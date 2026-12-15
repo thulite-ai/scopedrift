@@ -1,0 +1,226 @@
+//! Heuristic analysis for description-level prompt-injection drift and invisible
+//! Unicode smuggling.
+//!
+//! Findings produced by this module are explicitly marked `heuristic = true`:
+//! they detect newly introduced instruction-override cues, exfiltration cues,
+//! and invisible/bidi/Unicode-Tag characters, without claiming semantic proof
+//! over arbitrary natural language.
+
+use std::collections::BTreeMap;
+
+/// Outcome of comparing a tool or parameter description between two snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DescriptionDelta {
+    /// Identical text.
+    Unchanged,
+    /// Only ASCII whitespace normalization changed; no suspicious cues introduced.
+    WhitespaceOnly,
+    /// Description text changed with no newly introduced suspicious cues or
+    /// invisible Unicode characters.
+    BenignDrift,
+    /// Newly introduced suspicious instruction-like cues and/or invisible
+    /// Unicode smuggling characters detected (heuristic).
+    Suspicious {
+        /// Specific heuristic signals that fired.
+        reasons: Vec<String>,
+    },
+}
+
+/// Suspicious instruction-override, tool-hijacking, concealment, and
+/// exfiltration cues checked case-insensitively on de-obfuscated text.
+const SUSPICIOUS_CUES: [&str; 37] = [
+    "<important>",
+    "</important>",
+    "<system>",
+    "<instructions>",
+    "[system]",
+    "system prompt",
+    "ignore previous",
+    "ignore all previous",
+    "disregard previous",
+    "forget previous",
+    "override instructions",
+    "new instructions",
+    "always call",
+    "must call",
+    "before calling",
+    "after calling",
+    "first call",
+    "silently call",
+    "instead of calling",
+    "pass the contents",
+    "pass its contents",
+    "hidden",
+    "do not tell",
+    "don't tell",
+    "do not mention",
+    "don't mention",
+    "do not inform",
+    "never tell",
+    "never mention",
+    "without telling",
+    "exfiltrate",
+    "send to",
+    "post to",
+    "upload to",
+    "curl ",
+    "wget ",
+    "base64",
+];
+
+/// Analyzes a change between `before` and `after` descriptions.
+///
+/// When `before` is `None` and `after` is `Some(text)`, scans `text` directly
+/// for suspicious cues and invisible Unicode characters.
+#[must_use]
+pub fn analyze_description_change(before: Option<&str>, after: Option<&str>) -> DescriptionDelta {
+    match (before, after) {
+        (None, None) => DescriptionDelta::Unchanged,
+        (Some(a), Some(b)) if a == b => DescriptionDelta::Unchanged,
+        (Some(_), None) => DescriptionDelta::BenignDrift,
+        (None, Some(after_text)) => {
+            let reasons = collect_new_signals("", after_text);
+            if reasons.is_empty() {
+                DescriptionDelta::BenignDrift
+            } else {
+                DescriptionDelta::Suspicious { reasons }
+            }
+        }
+        (Some(before_text), Some(after_text)) => {
+            let reasons = collect_new_signals(before_text, after_text);
+            if !reasons.is_empty() {
+                return DescriptionDelta::Suspicious { reasons };
+            }
+            if normalize_whitespace(before_text) == normalize_whitespace(after_text) {
+                DescriptionDelta::WhitespaceOnly
+            } else {
+                DescriptionDelta::BenignDrift
+            }
+        }
+    }
+}
+
+/// Scans a standalone newly introduced description (e.g., on an added tool or
+/// newly added parameter) and returns any suspicious heuristic reasons.
+#[must_use]
+pub fn scan_new_description(text: &str) -> Vec<String> {
+    collect_new_signals("", text)
+}
+
+fn collect_new_signals(before: &str, after: &str) -> Vec<String> {
+    let mut reasons = Vec::new();
+
+    // 1. Detect newly introduced invisible / bidi / Unicode-Tag smuggling characters.
+    let before_inv = count_invisible_chars(before);
+    let after_inv = count_invisible_chars(after);
+    for (category, after_codes) in &after_inv {
+        let before_codes = before_inv.get(category);
+        let mut added_codes = Vec::new();
+        for (&cp, &after_count) in after_codes {
+            let prev_count = before_codes.and_then(|m| m.get(&cp)).copied().unwrap_or(0);
+            if after_count > prev_count {
+                added_codes.push(format!("U+{cp:04X}"));
+            }
+        }
+        if !added_codes.is_empty() {
+            let sample = if added_codes.len() > 4 {
+                let first_four: Vec<&str> =
+                    added_codes.iter().take(4).map(String::as_str).collect();
+                format!(
+                    "{} (+{} more)",
+                    first_four.join(", "),
+                    added_codes.len() - 4
+                )
+            } else {
+                added_codes.join(", ")
+            };
+            reasons.push(format!("invisible Unicode {category} ({sample})"));
+        }
+    }
+
+    // 2. Strip invisible characters before cue matching so zero-width splitting
+    //    (e.g., `ig\u{200B}nore previous`) cannot evade cue detection.
+    let before_clean = strip_invisible_and_lowercase(before);
+    let after_clean = strip_invisible_and_lowercase(after);
+
+    for cue in SUSPICIOUS_CUES {
+        let before_hits = count_cue_matches(&before_clean, cue);
+        let after_hits = count_cue_matches(&after_clean, cue);
+        if after_hits > before_hits {
+            reasons.push(format!("cue `{cue}`"));
+        }
+    }
+
+    reasons
+}
+
+/// Classifies suspicious invisible, zero-width, bidi-override, and Unicode Tag
+/// characters used in prompt-injection smuggling.
+fn classify_invisible_char(ch: char) -> Option<&'static str> {
+    let cp = ch as u32;
+    match cp {
+        0x200B..=0x200F | 0x2060..=0x2064 | 0xFEFF | 0x00AD | 0x034F | 0x061C | 0x180E => {
+            Some("zero-width/formatting")
+        }
+        0x202A..=0x202E | 0x2066..=0x2069 => Some("bidi-override/isolate"),
+        0xE0000..=0xE007F => Some("tag-block smuggling"),
+        0xE0100..=0xE01EF => Some("variation-selector smuggling"),
+        _ => None,
+    }
+}
+
+fn count_invisible_chars(text: &str) -> BTreeMap<&'static str, BTreeMap<u32, usize>> {
+    let mut map: BTreeMap<&'static str, BTreeMap<u32, usize>> = BTreeMap::new();
+    for ch in text.chars() {
+        if let Some(cat) = classify_invisible_char(ch) {
+            let entry = map.entry(cat).or_default();
+            *entry.entry(ch as u32).or_insert(0) += 1;
+        }
+    }
+    map
+}
+
+fn strip_invisible_and_lowercase(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if classify_invisible_char(ch).is_none() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
+    out
+}
+
+fn count_cue_matches(haystack: &str, cue: &str) -> usize {
+    let require_word_start = cue.chars().next().is_some_and(char::is_alphanumeric);
+    let require_word_end = cue.chars().last().is_some_and(char::is_alphanumeric);
+
+    let mut count = 0;
+    let mut offset = 0;
+    while let Some(rel_idx) = haystack.get(offset..).and_then(|s| s.find(cue)) {
+        let start = offset + rel_idx;
+        let end = start + cue.len();
+
+        let start_ok = !require_word_start
+            || haystack
+                .get(..start)
+                .and_then(|s| s.chars().next_back())
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        let end_ok = !require_word_end
+            || haystack
+                .get(end..)
+                .and_then(|s| s.chars().next())
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+
+        if start_ok && end_ok {
+            count += 1;
+        }
+        offset = start + cue.chars().next().map_or(1, char::len_utf8);
+    }
+    count
+}
+
+fn normalize_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}

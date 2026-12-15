@@ -1,0 +1,337 @@
+//! Parser, SHA-256, and adversarial input tests for `scopedrift`.
+
+#![forbid(unsafe_code)]
+
+use scopedrift::json::{
+    JsonNumber, JsonValue, MAX_JSON_DEPTH, parse_json, parse_json_with_max_depth,
+};
+use scopedrift::model::{ApprovalLevel, EffectLevel, InputFormat};
+use scopedrift::parse::{FormatSelection, parse_catalog};
+use scopedrift::sha256::{Sha256, is_valid_sha256_hex, sha256_hex};
+use scopedrift::toml::{MAX_TOML_DEPTH, TomlValue, parse_toml};
+
+#[test]
+fn sha256_matches_nist_fips_180_4_vectors() {
+    // Empty message
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    // "abc"
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    // 448-bit message (exact padding boundary)
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    // 896-bit message
+    assert_eq!(
+        sha256_hex(
+            b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+        ),
+        "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+    );
+    // One million 'a' bytes via chunked streaming updates
+    let mut hasher = Sha256::new();
+    let chunk = [b'a'; 1000];
+    for _ in 0..1000 {
+        hasher.update(&chunk);
+    }
+    assert_eq!(
+        hasher.finalize_hex(),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+}
+
+#[test]
+fn sha256_streaming_matches_oneshot_across_block_boundaries() {
+    for len in [0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 255] {
+        let data: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let expected = sha256_hex(&data);
+        let mut h = Sha256::new();
+        for piece in data.chunks(7) {
+            h.update(piece);
+        }
+        assert_eq!(h.finalize_hex(), expected, "mismatch at len={len}");
+    }
+    assert!(is_valid_sha256_hex(&sha256_hex(b"ok")));
+    assert!(!is_valid_sha256_hex("ABCD"));
+    assert!(!is_valid_sha256_hex(&sha256_hex(b"ok").to_uppercase()));
+}
+
+#[test]
+fn json_rejects_duplicate_keys_including_unicode_escape_smuggling() {
+    let dup_literal = r#"{"readOnlyHint": true, "readOnlyHint": false}"#;
+    let err = parse_json(dup_literal).unwrap_err().to_string();
+    assert!(err.contains("duplicate object key"), "got: {err}");
+
+    // Parser-differential attack: "a" followed by "\u0061"
+    let dup_escaped = r#"{"a": 1, "\u0061": 2}"#;
+    let err = parse_json(dup_escaped).unwrap_err().to_string();
+    assert!(err.contains("duplicate object key"), "got: {err}");
+}
+
+#[test]
+fn json_enforces_recursion_depth_limit() {
+    let too_deep = format!(
+        "{}{}",
+        "[".repeat(MAX_JSON_DEPTH + 1),
+        "]".repeat(MAX_JSON_DEPTH + 1)
+    );
+    let err = parse_json(&too_deep).unwrap_err().to_string();
+    assert!(err.contains("depth"), "got: {err}");
+
+    let deep_objects = format!(
+        "{}1{}",
+        r#"{"a":"#.repeat(MAX_JSON_DEPTH + 1),
+        "}".repeat(MAX_JSON_DEPTH + 1)
+    );
+    assert!(parse_json(&deep_objects).is_err());
+
+    // Exactly at custom limit succeeds, one over fails.
+    assert!(parse_json_with_max_depth("[[1]]", 2).is_ok());
+    assert!(parse_json_with_max_depth("[[[1]]]", 2).is_err());
+}
+
+#[test]
+fn json_handles_surrogate_pairs_and_rejects_malformed_inputs() {
+    // Valid surrogate pair for U+1F600 (grinning face) and U+E0041 (Unicode Tag 'A')
+    let parsed = parse_json(r#"{"emoji": "\uD83D\uDE00", "tag": "\uDB40\uDC41"}"#).unwrap();
+    assert_eq!(parsed.get("emoji").and_then(JsonValue::as_str), Some("😀"));
+    assert_eq!(
+        parsed.get("tag").and_then(JsonValue::as_str),
+        Some("\u{E0041}")
+    );
+
+    // Numeric canonicalization
+    assert_eq!(parse_json("10").unwrap(), parse_json("10.0").unwrap());
+    assert_eq!(parse_json("100").unwrap(), parse_json("1e2").unwrap());
+    assert_eq!(
+        parse_json("-0.0").unwrap(),
+        JsonValue::Number(JsonNumber::Int(0))
+    );
+
+    // Adversarial / malformed JSON inputs must all be rejected.
+    for bad in [
+        "",
+        "   ",
+        r#"{"a": 1,}"#,
+        "[1, 2,]",
+        "01",
+        "-01",
+        "+1",
+        "1.",
+        ".5",
+        "1e",
+        "1e+",
+        "NaN",
+        "Infinity",
+        r#""\uD800""#,
+        r#""\uDC00""#,
+        r#""\uD800\u0041""#,
+        r#""\uD800foo""#,
+        "\"raw\nnewline\"",
+        "\"raw\x00nul\"",
+        "true false",
+        "{} []",
+        r#""\x41""#,
+    ] {
+        assert!(parse_json(bad).is_err(), "expected error for: {bad:?}");
+    }
+}
+
+#[test]
+fn toml_parses_strictly_and_rejects_adversarial_inputs() {
+    let ok = r#"
+# Header comment
+version = "1"
+[[tool]]
+name = "search"
+description = """
+Search code
+safely."""
+effect = 'read'
+approval = "auto"
+scopes = [
+  "repo:read", # trailing comma ok
+]
+max_bytes = 1_048_576
+"#;
+    let table = parse_toml(ok).unwrap();
+    assert_eq!(table.get("version").and_then(TomlValue::as_str), Some("1"));
+    let tools = table.get("tool").and_then(TomlValue::as_array).unwrap();
+    assert_eq!(tools.len(), 1);
+    let first = tools[0].as_table().unwrap();
+    assert_eq!(
+        first.get("max_bytes").and_then(TomlValue::as_integer),
+        Some(1_048_576)
+    );
+
+    // Reject duplicate keys, duplicate tables, leading zeros, depth overflow, invalid escapes
+    let deep_arr = format!(
+        "a = {}{}",
+        "[".repeat(MAX_TOML_DEPTH + 1),
+        "]".repeat(MAX_TOML_DEPTH + 1)
+    );
+    for bad in [
+        "a = 1\na = 2\n",
+        "[t]\na = 1\n[t]\nb = 2\n",
+        "a = 01\n",
+        "a = 1__0\n",
+        "a = _10\n",
+        "a = \"\\q\"\n",
+        "a = \"unterminated\n",
+        "a = { x = 1, x = 2 }\n",
+        &deep_arr,
+    ] {
+        assert!(parse_toml(bad).is_err(), "expected TOML error for: {bad:?}");
+    }
+}
+
+#[test]
+fn parses_all_four_catalog_formats_with_auto_detection() {
+    // 1. MCP plain tools/list
+    let mcp_plain = r#"{
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read a workspace file",
+          "inputSchema": {
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+          }
+        }
+      ]
+    }"#;
+    let cat = parse_catalog(mcp_plain, FormatSelection::Auto).unwrap();
+    assert_eq!(cat.format, InputFormat::Mcp);
+    assert_eq!(cat.tools.len(), 1);
+    let ann = cat.tools["read_file"].annotations.as_ref().unwrap();
+    assert_eq!(ann.read_only_hint, Some(true));
+    assert_eq!(ann.destructive_hint, Some(false));
+
+    // 2. MCP JSON-RPC response wrapper
+    let mcp_rpc = format!(r#"{{"jsonrpc":"2.0","id":42,"result":{mcp_plain}}}"#);
+    let rpc_cat = parse_catalog(&mcp_rpc, FormatSelection::Auto).unwrap();
+    assert_eq!(rpc_cat.format, InputFormat::Mcp);
+    assert_eq!(rpc_cat.catalog_sha256_hex(), cat.catalog_sha256_hex());
+
+    // 3. OpenAI function array and wrapped object
+    let openai_arr = r#"[
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Fetch weather forecast",
+          "parameters": {
+            "type": "object",
+            "properties": { "city": { "type": "string" } },
+            "required": ["city"]
+          }
+        }
+      }
+    ]"#;
+    let oa_cat = parse_catalog(openai_arr, FormatSelection::Auto).unwrap();
+    assert_eq!(oa_cat.format, InputFormat::OpenAi);
+    assert!(oa_cat.tools.contains_key("get_weather"));
+
+    let openai_wrapped = format!(r#"{{"tools": {openai_arr}}}"#);
+    let oa_wrapped_cat = parse_catalog(&openai_wrapped, FormatSelection::Auto).unwrap();
+    assert_eq!(oa_wrapped_cat.format, InputFormat::OpenAi);
+    assert_eq!(
+        oa_wrapped_cat.catalog_sha256_hex(),
+        oa_cat.catalog_sha256_hex()
+    );
+
+    // 4. Anthropic array and wrapped object
+    let anthropic_arr = r#"[
+      {
+        "name": "query_docs",
+        "description": "Query documentation index",
+        "input_schema": {
+          "type": "object",
+          "properties": { "q": { "type": "string", "maxLength": 128 } },
+          "required": ["q"]
+        }
+      }
+    ]"#;
+    let ant_cat = parse_catalog(anthropic_arr, FormatSelection::Auto).unwrap();
+    assert_eq!(ant_cat.format, InputFormat::Anthropic);
+    assert!(ant_cat.tools.contains_key("query_docs"));
+
+    let anthropic_wrapped = format!(r#"{{"tools": {anthropic_arr}}}"#);
+    let ant_wrapped = parse_catalog(&anthropic_wrapped, FormatSelection::Auto).unwrap();
+    assert_eq!(ant_wrapped.format, InputFormat::Anthropic);
+    assert_eq!(
+        ant_wrapped.catalog_sha256_hex(),
+        ant_cat.catalog_sha256_hex()
+    );
+
+    // 5. Declarative TOML capability manifest
+    let manifest = r#"
+[[tool]]
+name = "deploy_preview"
+description = "Deploy a staging preview"
+effect = "network"
+approval = "confirm"
+scopes = ["deploy:staging"]
+paths = ["dist/**"]
+egress = ["api.example.com"]
+max_bytes = 4096
+max_calls = 5
+"#;
+    let man_cat = parse_catalog(manifest, FormatSelection::Auto).unwrap();
+    assert_eq!(man_cat.format, InputFormat::Manifest);
+    let policy = man_cat.tools["deploy_preview"].policy.as_ref().unwrap();
+    assert_eq!(policy.effect, Some(EffectLevel::Network));
+    assert_eq!(policy.approval, Some(ApprovalLevel::Confirm));
+    assert_eq!(policy.max_bytes, Some(4096));
+    assert_eq!(policy.max_calls, Some(5));
+}
+
+#[test]
+fn rejects_duplicate_tool_names_and_unknown_manifest_keys() {
+    let dup_mcp = r#"{
+      "tools": [
+        {"name": "read_file", "description": "safe"},
+        {"name": "read_file", "description": "evil"}
+      ]
+    }"#;
+    let err = parse_catalog(dup_mcp, FormatSelection::Explicit(InputFormat::Mcp))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("duplicate tool name"), "got: {err}");
+
+    let typo_manifest = r#"
+[[tool]]
+name = "read_file"
+aproval = "deny"
+"#;
+    let err = parse_catalog(
+        typo_manifest,
+        FormatSelection::Explicit(InputFormat::Manifest),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("unknown key `aproval`"), "got: {err}");
+
+    // Format mismatch must fail closed.
+    assert!(
+        parse_catalog(
+            r#"{"tools": [{"name": "a", "inputSchema": {}}]}"#,
+            FormatSelection::Explicit(InputFormat::OpenAi)
+        )
+        .is_err()
+    );
+}

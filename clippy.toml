@@ -1,0 +1,34 @@
+doc-valid-idents = [
+    "..",
+    "GitHub",
+    "OpenAI",
+    "Anthropic",
+    "MCP",
+    "SHA-256",
+    "FIPS-180-4",
+    "JSON-RPC",
+    "SCOPEDRIFT-LOCK-1",
+    "inputSchema",
+    "readOnlyHint",
+    "destructiveHint",
+    "idempotentHint",
+    "openWorldHint",
+    "additionalProperties",
+    "maxLength",
+    "minLength",
+    "maxItems",
+    "minItems",
+    "maxProperties",
+    "minProperties",
+    "exclusiveMaximum",
+    "exclusiveMinimum",
+    "uniqueItems",
+    "multipleOf",
+    "anyOf",
+    "oneOf",
+    "allOf",
+]
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
