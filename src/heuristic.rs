@@ -28,7 +28,7 @@ pub enum DescriptionDelta {
 
 /// Suspicious instruction-override, tool-hijacking, concealment, and
 /// exfiltration cues checked case-insensitively on de-obfuscated text.
-const SUSPICIOUS_CUES: [&str; 37] = [
+const SUSPICIOUS_CUES: &[&str] = &[
     "<important>",
     "</important>",
     "<system>",
@@ -50,7 +50,10 @@ const SUSPICIOUS_CUES: [&str; 37] = [
     "instead of calling",
     "pass the contents",
     "pass its contents",
-    "hidden",
+    "hidden instruction",
+    "hide this",
+    "keep this hidden",
+    "secretly",
     "do not tell",
     "don't tell",
     "do not mention",
@@ -138,12 +141,13 @@ fn collect_new_signals(before: &str, after: &str) -> Vec<String> {
         }
     }
 
-    // 2. Strip invisible characters before cue matching so zero-width splitting
-    //    (e.g., `ig\u{200B}nore previous`) cannot evade cue detection.
-    let before_clean = strip_invisible_and_lowercase(before);
-    let after_clean = strip_invisible_and_lowercase(after);
+    // 2. Strip invisible characters and collapse whitespace runs before cue
+    //    matching so zero-width splitting (`ig\u{200B}nore previous`) and
+    //    multiline/tab spacing (`ignore\nprevious`) cannot evade cue detection.
+    let before_clean = strip_invisible_and_normalize_for_cues(before);
+    let after_clean = strip_invisible_and_normalize_for_cues(after);
 
-    for cue in SUSPICIOUS_CUES {
+    for &cue in SUSPICIOUS_CUES {
         let before_hits = count_cue_matches(&before_clean, cue);
         let after_hits = count_cue_matches(&after_clean, cue);
         if after_hits > before_hits {
@@ -180,10 +184,20 @@ fn count_invisible_chars(text: &str) -> BTreeMap<&'static str, BTreeMap<u32, usi
     map
 }
 
-fn strip_invisible_and_lowercase(text: &str) -> String {
+fn strip_invisible_and_normalize_for_cues(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut prev_ws = false;
     for ch in text.chars() {
-        if classify_invisible_char(ch).is_none() {
+        if classify_invisible_char(ch).is_some() {
+            continue;
+        }
+        if ch.is_ascii_whitespace() || ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            prev_ws = false;
             for lower in ch.to_lowercase() {
                 out.push(lower);
             }

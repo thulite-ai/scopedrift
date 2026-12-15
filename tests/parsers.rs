@@ -335,3 +335,84 @@ aproval = "deny"
         .is_err()
     );
 }
+
+#[test]
+fn rejects_ambiguous_sibling_result_and_tools_envelopes() {
+    let cases = [
+        // Both result.tools (non-empty) and top-level tools
+        r#"{"result":{"tools":[{"name":"a"}]},"tools":[{"name":"b"}]}"#,
+        // Decoy empty result.tools alongside top-level tools
+        r#"{"result":{"tools":[]},"tools":[{"name":"b"}]}"#,
+        // Result object without tools alongside top-level tools
+        r#"{"result":{},"tools":[{"name":"b"}]}"#,
+        // Result null alongside top-level tools
+        r#"{"result":null,"tools":[{"name":"b"}]}"#,
+    ];
+
+    for input in cases {
+        for sel in [
+            FormatSelection::Auto,
+            FormatSelection::Explicit(InputFormat::Mcp),
+            FormatSelection::Explicit(InputFormat::OpenAi),
+            FormatSelection::Explicit(InputFormat::Anthropic),
+        ] {
+            let err = parse_catalog(input, sel).unwrap_err();
+            assert!(
+                matches!(err, scopedrift::Error::Schema(_)),
+                "expected Error::Schema for {input} ({sel:?}), got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(
+                    "ambiguous catalog envelope: contains both `result` and top-level `tools`"
+                ),
+                "unexpected error message for {input} ({sel:?}): {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_ambiguous_mixed_format_tool_objects() {
+    let mixed_cases = [
+        // OpenAI + MCP inputSchema
+        r#"{"tools":[{"type":"function","function":{"name":"a"},"inputSchema":{"type":"object"}}]}"#,
+        // OpenAI + MCP annotations
+        r#"{"tools":[{"type":"function","function":{"name":"a"},"annotations":{"readOnlyHint":true}}]}"#,
+        // OpenAI + Anthropic input_schema
+        r#"[{"type":"function","function":{"name":"a"},"input_schema":{"type":"object"}}]"#,
+        // Anthropic + MCP inputSchema
+        r#"{"tools":[{"name":"a","input_schema":{"type":"object"},"inputSchema":{"type":"object"}}]}"#,
+        // Anthropic + MCP annotations
+        r#"[{"name":"a","input_schema":{"type":"object"},"annotations":{"readOnlyHint":true}}]"#,
+        // Cross-item mixed array (MCP + Anthropic)
+        r#"{"tools":[{"name":"a","inputSchema":{"type":"object"}},{"name":"b","input_schema":{"type":"object"}}]}"#,
+        // Cross-item mixed array (OpenAI + MCP)
+        r#"{"tools":[{"type":"function","function":{"name":"a"}},{"name":"b","inputSchema":{"type":"object"}}]}"#,
+    ];
+
+    for input in mixed_cases {
+        let err = parse_catalog(input, FormatSelection::Auto).unwrap_err();
+        assert!(
+            matches!(err, scopedrift::Error::Schema(_)),
+            "expected Error::Schema in auto mode for {input}, got {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("ambiguous tool definition mixes multiple schema formats"),
+            "unexpected error message in auto mode for {input}: {err}"
+        );
+
+        // Explicit parsers must also fail closed on mixed definitions.
+        for fmt in [
+            InputFormat::Mcp,
+            InputFormat::OpenAi,
+            InputFormat::Anthropic,
+        ] {
+            let explicit_err = parse_catalog(input, FormatSelection::Explicit(fmt));
+            assert!(
+                matches!(explicit_err, Err(scopedrift::Error::Schema(_))),
+                "expected Error::Schema in explicit {fmt} mode for {input}, got {explicit_err:?}"
+            );
+        }
+    }
+}

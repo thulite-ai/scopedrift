@@ -82,9 +82,56 @@ fn looks_like_json_catalog(trimmed: &str) -> bool {
     false
 }
 
+fn reject_ambiguous_envelope(map: &BTreeMap<String, JsonValue>) -> Result<()> {
+    if map.contains_key("result") && map.contains_key("tools") {
+        return Err(Error::Schema(String::from(
+            "ambiguous catalog envelope: contains both `result` and top-level `tools`",
+        )));
+    }
+    Ok(())
+}
+
+fn detect_tool_object_format(obj: &BTreeMap<String, JsonValue>) -> Result<Option<InputFormat>> {
+    let has_openai = obj.contains_key("function")
+        || obj.get("type").and_then(JsonValue::as_str) == Some("function");
+    let has_anthropic = obj.contains_key("input_schema");
+    let has_mcp = obj.contains_key("inputSchema") || obj.contains_key("annotations");
+
+    let marker_count = usize::from(has_openai) + usize::from(has_anthropic) + usize::from(has_mcp);
+    if marker_count > 1 {
+        return Err(Error::Schema(String::from(
+            "ambiguous tool definition mixes multiple schema formats",
+        )));
+    }
+    if has_openai {
+        Ok(Some(InputFormat::OpenAi))
+    } else if has_anthropic {
+        Ok(Some(InputFormat::Anthropic))
+    } else if has_mcp {
+        Ok(Some(InputFormat::Mcp))
+    } else {
+        Ok(None)
+    }
+}
+
+fn ensure_tool_format_matches(
+    obj: &BTreeMap<String, JsonValue>,
+    expected: InputFormat,
+) -> Result<()> {
+    if let Some(detected) = detect_tool_object_format(obj)?
+        && detected != expected
+    {
+        return Err(Error::Schema(String::from(
+            "ambiguous tool definition mixes multiple schema formats",
+        )));
+    }
+    Ok(())
+}
+
 fn detect_json_format(value: &JsonValue) -> Result<InputFormat> {
     match value {
         JsonValue::Object(map) => {
+            reject_ambiguous_envelope(map)?;
             if let Some(result_obj) = map.get("result").and_then(JsonValue::as_object)
                 && result_obj
                     .get("tools")
@@ -111,23 +158,26 @@ fn detect_tool_array_format(
     items: &[JsonValue],
     wrapped_in_tools_key: bool,
 ) -> Result<InputFormat> {
+    let mut detected: Option<InputFormat> = None;
     for item in items {
         let Some(obj) = item.as_object() else {
             return Err(Error::Schema(String::from(
                 "every entry in tools array must be a JSON object",
             )));
         };
-        if obj.contains_key("function")
-            || obj.get("type").and_then(JsonValue::as_str) == Some("function")
-        {
-            return Ok(InputFormat::OpenAi);
+        if let Some(fmt) = detect_tool_object_format(obj)? {
+            if let Some(prev) = detected
+                && prev != fmt
+            {
+                return Err(Error::Schema(String::from(
+                    "ambiguous tool definition mixes multiple schema formats",
+                )));
+            }
+            detected = Some(fmt);
         }
-        if obj.contains_key("input_schema") {
-            return Ok(InputFormat::Anthropic);
-        }
-        if obj.contains_key("inputSchema") || obj.contains_key("annotations") {
-            return Ok(InputFormat::Mcp);
-        }
+    }
+    if let Some(fmt) = detected {
+        return Ok(fmt);
     }
     if wrapped_in_tools_key {
         // Default `{"tools": [...]}` with minimal `{name, description}` entries to MCP.
@@ -148,6 +198,7 @@ fn parse_mcp_json(input: &str) -> Result<Catalog> {
 fn parse_mcp_value(value: &JsonValue) -> Result<Catalog> {
     let tools_arr = match value {
         JsonValue::Object(map) => {
+            reject_ambiguous_envelope(map)?;
             if let Some(result_val) = map.get("result") {
                 let Some(result_obj) = result_val.as_object() else {
                     return Err(Error::Schema(String::from(
@@ -182,6 +233,7 @@ fn parse_mcp_value(value: &JsonValue) -> Result<Catalog> {
                 "MCP tool at index {idx} must be a JSON object"
             )));
         };
+        ensure_tool_format_matches(obj, InputFormat::Mcp)?;
         let name = extract_required_name(obj, "MCP", idx)?;
         let description = extract_optional_string(obj, "description", &name)?;
         let input_schema = extract_optional_schema(obj, "inputSchema", &name)?;
@@ -230,6 +282,7 @@ fn parse_openai_value(value: &JsonValue) -> Result<Catalog> {
                 "OpenAI tool at index {idx} must be a JSON object"
             )));
         };
+        ensure_tool_format_matches(obj, InputFormat::OpenAi)?;
         let kind = obj.get("type").and_then(JsonValue::as_str).ok_or_else(|| {
             Error::Schema(format!(
                 "OpenAI tool at index {idx} missing string `type` (expected `\"function\"`)"
@@ -282,6 +335,7 @@ fn parse_anthropic_value(value: &JsonValue) -> Result<Catalog> {
                 "Anthropic tool at index {idx} must be a JSON object"
             )));
         };
+        ensure_tool_format_matches(obj, InputFormat::Anthropic)?;
         let name = extract_required_name(obj, "Anthropic", idx)?;
         let description = extract_optional_string(obj, "description", &name)?;
         let input_schema = extract_optional_schema(obj, "input_schema", &name)?;
@@ -307,14 +361,16 @@ fn parse_anthropic_value(value: &JsonValue) -> Result<Catalog> {
 fn extract_top_or_wrapped_array<'a>(value: &'a JsonValue, label: &str) -> Result<&'a [JsonValue]> {
     match value {
         JsonValue::Array(items) => Ok(items.as_slice()),
-        JsonValue::Object(map) => map
-            .get("tools")
-            .and_then(JsonValue::as_array)
-            .ok_or_else(|| {
-                Error::Schema(format!(
-                    "{label} catalog object must contain a `tools` array"
-                ))
-            }),
+        JsonValue::Object(map) => {
+            reject_ambiguous_envelope(map)?;
+            map.get("tools")
+                .and_then(JsonValue::as_array)
+                .ok_or_else(|| {
+                    Error::Schema(format!(
+                        "{label} catalog object must contain a `tools` array"
+                    ))
+                })
+        }
         _ => Err(Error::Schema(format!(
             "{label} catalog must be a JSON array or an object containing `tools`"
         ))),

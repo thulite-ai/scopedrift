@@ -25,7 +25,8 @@ pub fn render_diff_human(command: &str, report: &DiffReport, fail_on: FailOn) ->
 
     let _ = writeln!(
         out,
-        "scopedrift {command}: {status} (policy: --fail-on {fail_on})"
+        "scopedrift {}: {status} (policy: --fail-on {fail_on})",
+        sanitize_terminal(command)
     );
     let _ = writeln!(
         out,
@@ -68,8 +69,12 @@ pub fn render_diff_human(command: &str, report: &DiffReport, fail_on: FailOn) ->
             let actual = stale.actual_sha256.as_deref().unwrap_or("<removed>");
             let _ = writeln!(
                 out,
-                "  - [REFUSED] {} ({}): expected after_sha256={}, actual={actual} (reason: {})",
-                stale.tool, stale.finding_kind, stale.expected_sha256, stale.reason
+                "  - [REFUSED] {} ({}): expected after_sha256={}, actual={} (reason: {})",
+                sanitize_terminal(&stale.tool),
+                stale.finding_kind,
+                sanitize_terminal(&stale.expected_sha256),
+                sanitize_terminal(actual),
+                sanitize_terminal(&stale.reason)
             );
         }
     }
@@ -85,12 +90,12 @@ fn write_human_finding(out: &mut String, f: &Finding) {
         "[{kind}] ({sev}){heuristic_tag}{waived_tag} {tool} @ {field_path}: {msg}",
         kind = f.kind,
         sev = f.severity,
-        tool = f.tool,
-        field_path = f.path,
-        msg = f.message
+        tool = sanitize_terminal(&f.tool),
+        field_path = sanitize_terminal(&f.path),
+        msg = sanitize_terminal(&f.message)
     );
     if let Some(reason) = &f.waiver_reason {
-        let _ = writeln!(out, "  waiver: {reason}");
+        let _ = writeln!(out, "  waiver: {}", sanitize_terminal(reason));
     }
     if let Some(sha) = &f.after_sha256
         && !f.waived
@@ -101,8 +106,31 @@ fn write_human_finding(out: &mut String, f: &Finding) {
                 | crate::diff::FindingKind::SuspiciousDescription
         )
     {
-        let _ = writeln!(out, "  after_sha256: {sha}");
+        let _ = writeln!(out, "  after_sha256: {}", sanitize_terminal(sha));
     }
+}
+
+/// Escapes ASCII control characters (`< 0x20` and `0x7F`, including `\x1B` ANSI
+/// ESC) and C1 control characters (`U+0080..=U+009F`) so hostile tool names,
+/// paths, descriptions, or values cannot inject ANSI escape sequences or forge
+/// terminal log lines.
+fn sanitize_terminal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7F => {
+                let _ = write!(out, "\\x{:02X}", c as u32);
+            }
+            c if (0x80..=0x9F).contains(&(c as u32)) => {
+                let _ = write!(out, "\\u{{{:04X}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Renders a deterministic Schema-1 JSON report for `diff`, `verify`, or `git`.

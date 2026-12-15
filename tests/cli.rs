@@ -548,3 +548,89 @@ reason = "Old approval"
         Some(2)
     );
 }
+
+#[test]
+fn cli_rejects_ambiguous_envelopes_mixed_formats_and_sanitizes_ansi() {
+    let tmp = TempDir::new("adversarial");
+    let clean = tmp.write("clean.json", r#"{"tools":[]}"#);
+
+    // 1. Ambiguous sibling `result` + `tools` envelopes fail closed with exit 2
+    let dual = tmp.write(
+        "dual.json",
+        r#"{"result":{"tools":[{"name":"a"}]},"tools":[{"name":"b"}]}"#,
+    );
+    let decoy = tmp.write(
+        "decoy.json",
+        r#"{"result":{"tools":[]},"tools":[{"name":"b"}]}"#,
+    );
+    for bad in [&dual, &decoy] {
+        for extra in [&[][..], &["--format", "mcp"][..]] {
+            let mut args = vec!["diff", clean.to_str().unwrap(), bad.to_str().unwrap()];
+            args.extend_from_slice(extra);
+            let out = run_cli(&args);
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "expected exit 2 for {args:?}, stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    // 2. Mixed OpenAI+MCP and Anthropic+MCP tool objects fail closed with exit 2
+    let mixed_openai_mcp = tmp.write(
+        "mixed_openai_mcp.json",
+        r#"{"tools":[{"type":"function","function":{"name":"a"},"inputSchema":{"type":"object"}}]}"#,
+    );
+    let mixed_anthropic_mcp = tmp.write(
+        "mixed_anthropic_mcp.json",
+        r#"{"tools":[{"name":"a","input_schema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}"#,
+    );
+    for bad in [&mixed_openai_mcp, &mixed_anthropic_mcp] {
+        let out = run_cli(&["diff", clean.to_str().unwrap(), bad.to_str().unwrap()]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for mixed tool {}, stderr={}",
+            bad.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 3. Deleting a constrained property under open `additionalProperties` fails default `--fail-on widening` (exit 1)
+    let prop_before = tmp.write(
+        "prop_before.json",
+        r#"{"tools":[{"name":"run","inputSchema":{"type":"object","properties":{"cmd":{"type":"string","enum":["ls"]}}}}]}"#,
+    );
+    let prop_after = tmp.write(
+        "prop_after.json",
+        r#"{"tools":[{"name":"run","inputSchema":{"type":"object","properties":{}}}]}"#,
+    );
+    let prop_out = run_cli(&[
+        "diff",
+        prop_before.to_str().unwrap(),
+        prop_after.to_str().unwrap(),
+    ]);
+    assert_eq!(prop_out.status.code(), Some(1));
+
+    // 4. ANSI escape sequences in tool names never appear raw in human output
+    let ansi_after = tmp.write(
+        "ansi.json",
+        r#"{"tools":[{"name":"\u001b[31mpwned\u001b[0m","description":"Runs commands."}]}"#,
+    );
+    let ansi_out = run_cli(&[
+        "diff",
+        clean.to_str().unwrap(),
+        ansi_after.to_str().unwrap(),
+    ]);
+    assert_eq!(ansi_out.status.code(), Some(1));
+    let stdout = String::from_utf8(ansi_out.stdout).unwrap();
+    assert!(
+        !stdout.contains('\u{001b}'),
+        "raw ANSI ESC appeared in CLI human output: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("\\x1B[31mpwned\\x1B[0m"),
+        "expected escaped ANSI sequence in stdout: {stdout}"
+    );
+}

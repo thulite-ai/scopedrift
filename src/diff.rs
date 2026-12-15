@@ -1063,12 +1063,7 @@ fn diff_schema(before: &JsonValue, after: &JsonValue, path: &str, ctx: &mut Tool
 
     diff_schema_docs(old_obj, new_obj, path, ctx);
     diff_schema_type(old_obj.get("type"), new_obj.get("type"), path, ctx);
-    diff_schema_properties(
-        old_obj.get("properties"),
-        new_obj.get("properties"),
-        path,
-        ctx,
-    );
+    diff_schema_properties(old_obj, new_obj, path, ctx);
     diff_schema_required(old_obj, new_obj, path, ctx);
     diff_additional_properties(
         old_obj.get("additionalProperties"),
@@ -1147,24 +1142,28 @@ fn diff_schema_bounds(
     path: &str,
     ctx: &mut ToolDiffCtx<'_>,
 ) {
-    for key in [
-        "maxLength",
-        "maximum",
-        "exclusiveMaximum",
-        "maxItems",
-        "maxProperties",
-    ] {
+    for key in ["maxLength", "maximum", "maxItems", "maxProperties"] {
         diff_upper_bound(old_obj.get(key), new_obj.get(key), path, key, ctx);
     }
-    for key in [
-        "minLength",
-        "minimum",
-        "exclusiveMinimum",
-        "minItems",
-        "minProperties",
-    ] {
+    diff_exclusive_bound(
+        old_obj.get("exclusiveMaximum"),
+        new_obj.get("exclusiveMaximum"),
+        path,
+        "exclusiveMaximum",
+        true,
+        ctx,
+    );
+    for key in ["minLength", "minimum", "minItems", "minProperties"] {
         diff_lower_bound(old_obj.get(key), new_obj.get(key), path, key, ctx);
     }
+    diff_exclusive_bound(
+        old_obj.get("exclusiveMinimum"),
+        new_obj.get("exclusiveMinimum"),
+        path,
+        "exclusiveMinimum",
+        false,
+        ctx,
+    );
     diff_unique_items(
         old_obj.get("uniqueItems"),
         new_obj.get("uniqueItems"),
@@ -1370,14 +1369,33 @@ fn diff_schema_type(
     }
 }
 
+/// Returns `true` only when `obj` strictly forbids undeclared property keys:
+/// `additionalProperties` is explicitly `false` and `patternProperties` is
+/// absent or empty.
+fn schema_forbids_undeclared_properties(obj: &BTreeMap<String, JsonValue>) -> bool {
+    if !matches!(
+        obj.get("additionalProperties"),
+        Some(JsonValue::Bool(false))
+    ) {
+        return false;
+    }
+    match obj.get("patternProperties") {
+        None => true,
+        Some(JsonValue::Object(map)) => map.is_empty(),
+        // Fail closed if `patternProperties` has an unexpected non-object shape.
+        Some(_) => false,
+    }
+}
+
 fn diff_schema_properties(
-    before: Option<&JsonValue>,
-    after: Option<&JsonValue>,
+    old_obj: &BTreeMap<String, JsonValue>,
+    new_obj: &BTreeMap<String, JsonValue>,
     path: &str,
     ctx: &mut ToolDiffCtx<'_>,
 ) {
-    let old_props = before.and_then(JsonValue::as_object);
-    let new_props = after.and_then(JsonValue::as_object);
+    let old_props = old_obj.get("properties").and_then(JsonValue::as_object);
+    let new_props = new_obj.get("properties").and_then(JsonValue::as_object);
+    let after_forbids_undeclared = schema_forbids_undeclared_properties(new_obj);
 
     let mut names = BTreeSet::new();
     if let Some(m) = old_props {
@@ -1419,13 +1437,25 @@ fn diff_schema_properties(
                 }
             }
             (Some(removed_schema), None) => {
-                ctx.push(
-                    FindingKind::Narrowed,
-                    prop_path,
-                    format!("input parameter `{name}` removed"),
-                    Some(removed_schema.to_canonical_json()),
-                    None,
-                );
+                if after_forbids_undeclared {
+                    ctx.push(
+                        FindingKind::Narrowed,
+                        prop_path,
+                        format!("input parameter `{name}` removed"),
+                        Some(removed_schema.to_canonical_json()),
+                        None,
+                    );
+                } else {
+                    ctx.push(
+                        FindingKind::SchemaWidened,
+                        prop_path,
+                        format!(
+                            "property `{name}` constraints dropped while key remains accepted by `additionalProperties`/`patternProperties`"
+                        ),
+                        Some(removed_schema.to_canonical_json()),
+                        None,
+                    );
+                }
             }
             (Some(old_prop), Some(new_prop)) => {
                 diff_schema(old_prop, new_prop, &prop_path, ctx);
@@ -1457,15 +1487,18 @@ fn diff_schema_required(
     let new_req = extract_string_set(new_obj.get("required"));
     let old_props = old_obj.get("properties").and_then(JsonValue::as_object);
     let new_props = new_obj.get("properties").and_then(JsonValue::as_object);
+    let after_forbids_undeclared = schema_forbids_undeclared_properties(new_obj);
     let req_path = format!("{path}.required");
 
     for removed_req in old_req.difference(&new_req) {
-        // Only flag removing a field from `required` as SCHEMA_WIDENED if the
-        // parameter still exists (or properties are unconstrained); if the
-        // parameter itself was deleted, that's already reported as NARROWED.
-        let param_deleted = old_props.is_some_and(|m| m.contains_key(removed_req))
-            && new_props.is_some_and(|m| !m.contains_key(removed_req));
-        if !param_deleted {
+        // Only suppress removing a field from `required` when the parameter
+        // itself was deleted AND `after` strictly forbids undeclared properties
+        // (`additionalProperties: false` with no `patternProperties`); otherwise
+        // the key remains accepted without being required, which widens inputs.
+        let param_deleted_and_disallowed = after_forbids_undeclared
+            && old_props.is_some_and(|m| m.contains_key(removed_req))
+            && new_props.is_none_or(|m| !m.contains_key(removed_req));
+        if !param_deleted_and_disallowed {
             ctx.push(
                 FindingKind::SchemaWidened,
                 req_path.clone(),
@@ -1686,6 +1719,71 @@ fn diff_schema_const(
             Some(new.to_canonical_json()),
         ),
         (None, None) => {}
+    }
+}
+
+fn diff_exclusive_bound(
+    before: Option<&JsonValue>,
+    after: Option<&JsonValue>,
+    path: &str,
+    keyword: &str,
+    is_upper: bool,
+    ctx: &mut ToolDiffCtx<'_>,
+) {
+    if before == after {
+        return;
+    }
+    let field_path = format!("{path}.{keyword}");
+    match (before, after) {
+        // Draft-04 / OpenAPI 3.0 boolean form
+        (Some(JsonValue::Bool(true)), None) => ctx.push(
+            FindingKind::SchemaWidened,
+            field_path,
+            format!("exclusive bound `{keyword}` (true) removed"),
+            Some(String::from("true")),
+            None,
+        ),
+        (Some(JsonValue::Bool(true)), Some(JsonValue::Bool(false))) => ctx.push(
+            FindingKind::SchemaWidened,
+            field_path,
+            format!("exclusive bound `{keyword}` loosened from true to false"),
+            Some(String::from("true")),
+            Some(String::from("false")),
+        ),
+        (None, Some(JsonValue::Bool(true))) => ctx.push(
+            FindingKind::Narrowed,
+            field_path,
+            format!("exclusive bound `{keyword}` tightened to true"),
+            None,
+            Some(String::from("true")),
+        ),
+        (Some(JsonValue::Bool(false)), Some(JsonValue::Bool(true))) => ctx.push(
+            FindingKind::Narrowed,
+            field_path,
+            format!("exclusive bound `{keyword}` tightened from false to true"),
+            Some(String::from("false")),
+            Some(String::from("true")),
+        ),
+        (None | Some(JsonValue::Bool(false)), None | Some(JsonValue::Bool(false))) => {
+            // `false` and omitted are semantically identical in Draft-04 / OpenAPI 3.0.
+        }
+        // Draft-06+ numeric form
+        (Some(JsonValue::Number(_)), Some(JsonValue::Number(_)) | None)
+        | (None, Some(JsonValue::Number(_))) => {
+            if is_upper {
+                diff_upper_bound(before, after, path, keyword, ctx);
+            } else {
+                diff_lower_bound(before, after, path, keyword, ctx);
+            }
+        }
+        // Type change between boolean and numeric, or unexpected JSON value type -> fail closed.
+        _ => ctx.push(
+            FindingKind::SchemaWidened,
+            field_path,
+            format!("exclusive bound `{keyword}` changed representation (fail-closed widening)"),
+            before.map(JsonValue::to_canonical_json),
+            after.map(JsonValue::to_canonical_json),
+        ),
     }
 }
 
