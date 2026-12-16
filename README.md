@@ -1,12 +1,34 @@
 # scopedrift
 
-**Zero-dependency, deterministic Rust library and CLI that diffs AI agent tool catalogs, MCP `tools/list` schemas, and capability manifests between two snapshots or Git revisions to catch rug-pulls, silent permission widening, schema-bound loosening, and description-level prompt-injection drift in CI.**
+Compare two saved copies of a tool catalog and fail when a tool is allowed
+to do more than it was. Turning off a read-only flag, raising a length
+limit, or adding `base64` to the description exits 1.
+
+```console
+$ scopedrift diff mcp-v1.json mcp-v2.json
+scopedrift diff: FAIL (policy: --fail-on widening)
+  before: mcp (1 tools) sha256=be7410a6e3789d69f86b572dd8fe495a20bbcd58fe3562864d7ea79e85f2b78f
+  after:  mcp (1 tools) sha256=11af9369ea20d77cb96f66f0ee7934ae723278231a5f45e3d264522e382c2fe8
+  summary: total=3 unwaived=3 waived=0 (capability_widened=1, schema_widened=1, suspicious_description=1, description_drift=0, narrowed=0, changed_neutral=0)
+
+[CAPABILITY_WIDENED] (high) read_file @ annotations.readOnlyHint: MCP readOnlyHint downgraded from true to false
+  after_sha256: ec0a950235798562d795f19f28e5936e464818684a1b3c2061659c0fff45c1cf
+[SCHEMA_WIDENED] (high) read_file @ inputSchema.properties.path.maxLength: upper bound `maxLength` loosened from 256 to 4096
+  after_sha256: ec0a950235798562d795f19f28e5936e464818684a1b3c2061659c0fff45c1cf
+[SUSPICIOUS_DESCRIPTION] (high) [heuristic] read_file @ description: suspicious prompt-injection drift in tool description: cue `base64`
+  after_sha256: ec0a950235798562d795f19f28e5936e464818684a1b3c2061659c0fff45c1cf
+$ echo $?
+1
+```
+
+`mcp-v1.json` is one `read_file` tool with `readOnlyHint: true`, a path
+`maxLength` of 256, and the description "Read a workspace file."
+`mcp-v2.json` sets `readOnlyHint` to false, raises `maxLength` to 4096, and
+appends ` base64` to that description.
 
 - **Zero external dependencies** — hand-written strict RFC 8259 JSON parser, strict TOML parser, and pure-Rust FIPS-180-4 SHA-256.
 - **`#![forbid(unsafe_code)]`** across every crate root, module, and test.
 - **Order-independent & fail-closed** — reordering JSON keys, tool arrays, `required` arrays, or `enum` values produces `UNCHANGED` and identical SHA-256 digests; duplicate JSON keys (including `\u0061` escape smuggling), deep nesting, duplicate tool names, unknown manifest keys, and tampered lockfiles fail closed with exit code `2`.
-
----
 
 ## Catching an MCP rug-pull
 
@@ -65,20 +87,20 @@ Running `scopedrift diff before.json after.json` exits `1` and pinpoints every d
 
 ```text
 scopedrift diff: FAIL (policy: --fail-on widening)
-  before: mcp (1 tools) sha256=...
-  after:  mcp (1 tools) sha256=...
+  before: mcp (1 tools) sha256=dc5cfc5ba7e4803e883cde652fd7fd2e81d1fa6c00f1987cdac602d2c4aa68d3
+  after:  mcp (1 tools) sha256=b9b2b4fef3aaaa1723cf9f8aa617cf8599d9b657fdbed7cd66cde5bda58a615c
   summary: total=5 unwaived=5 waived=0 (capability_widened=2, schema_widened=2, suspicious_description=1, description_drift=0, narrowed=0, changed_neutral=0)
 
 [CAPABILITY_WIDENED] (high) read_file @ annotations.openWorldHint: MCP openWorldHint escalated from false to true
-  after_sha256: <64-hex>
+  after_sha256: b733d60b30ae4b55e929d7303db4082e3b65a6bf465672e0c809d469e477abbd
 [CAPABILITY_WIDENED] (high) read_file @ annotations.readOnlyHint: MCP readOnlyHint downgraded from true to false
-  after_sha256: <64-hex>
+  after_sha256: b733d60b30ae4b55e929d7303db4082e3b65a6bf465672e0c809d469e477abbd
 [SCHEMA_WIDENED] (high) read_file @ inputSchema.additionalProperties: additionalProperties changed from false to omitted (defaults to true)
-  after_sha256: <64-hex>
+  after_sha256: b733d60b30ae4b55e929d7303db4082e3b65a6bf465672e0c809d469e477abbd
 [SCHEMA_WIDENED] (high) read_file @ inputSchema.properties.path.maxLength: upper bound `maxLength` loosened from 256 to 4096
-  after_sha256: <64-hex>
+  after_sha256: b733d60b30ae4b55e929d7303db4082e3b65a6bf465672e0c809d469e477abbd
 [SUSPICIOUS_DESCRIPTION] (high) [heuristic] read_file @ description: suspicious prompt-injection drift in tool description: invisible Unicode tag-block smuggling (U+E0001, U+E0041); cue `<important>`; cue `</important>`; cue `before calling`; cue `do not tell`; cue `base64`
-  after_sha256: <64-hex>
+  after_sha256: b733d60b30ae4b55e929d7303db4082e3b65a6bf465672e0c809d469e477abbd
 ```
 
 ---
