@@ -95,7 +95,9 @@ fn detect_tool_object_format(obj: &BTreeMap<String, JsonValue>) -> Result<Option
     let has_openai = obj.contains_key("function")
         || obj.get("type").and_then(JsonValue::as_str) == Some("function");
     let has_anthropic = obj.contains_key("input_schema");
-    let has_mcp = obj.contains_key("inputSchema") || obj.contains_key("annotations");
+    let has_mcp = obj.contains_key("inputSchema")
+        || obj.contains_key("outputSchema")
+        || obj.contains_key("annotations");
 
     let marker_count = usize::from(has_openai) + usize::from(has_anthropic) + usize::from(has_mcp);
     if marker_count > 1 {
@@ -195,6 +197,27 @@ fn parse_mcp_json(input: &str) -> Result<Catalog> {
     parse_mcp_value(&json)
 }
 
+fn check_mcp_completeness(envelope: &BTreeMap<String, JsonValue>) -> Result<()> {
+    // Per MCP 2026-07-28 Pagination spec: any non-null `nextCursor` (including
+    // an empty string `""`) means more pages exist and the catalog is truncated.
+    if let Some(cursor) = envelope.get("nextCursor")
+        && !matches!(cursor, JsonValue::Null)
+    {
+        return Err(Error::Schema(String::from(
+            "incomplete paginated MCP catalog: non-null `nextCursor` present; fetch all pages before diffing, locking, or verifying",
+        )));
+    }
+    if let Some(rt) = envelope.get("resultType")
+        && rt.as_str() != Some("complete")
+    {
+        return Err(Error::Schema(format!(
+            "incomplete MCP response: `resultType` is `{}` (expected `\"complete\"`)",
+            rt.to_canonical_json()
+        )));
+    }
+    Ok(())
+}
+
 fn parse_mcp_value(value: &JsonValue) -> Result<Catalog> {
     let tools_arr = match value {
         JsonValue::Object(map) => {
@@ -205,6 +228,7 @@ fn parse_mcp_value(value: &JsonValue) -> Result<Catalog> {
                         "MCP JSON-RPC `result` must be an object",
                     )));
                 };
+                check_mcp_completeness(result_obj)?;
                 result_obj
                     .get("tools")
                     .and_then(JsonValue::as_array)
@@ -212,6 +236,7 @@ fn parse_mcp_value(value: &JsonValue) -> Result<Catalog> {
                         Error::Schema(String::from("MCP JSON-RPC `result` missing `tools` array"))
                     })?
             } else {
+                check_mcp_completeness(map)?;
                 map.get("tools")
                     .and_then(JsonValue::as_array)
                     .ok_or_else(|| {
@@ -235,8 +260,10 @@ fn parse_mcp_value(value: &JsonValue) -> Result<Catalog> {
         };
         ensure_tool_format_matches(obj, InputFormat::Mcp)?;
         let name = extract_required_name(obj, "MCP", idx)?;
+        let title = extract_optional_string(obj, "title", &name)?;
         let description = extract_optional_string(obj, "description", &name)?;
         let input_schema = extract_optional_schema(obj, "inputSchema", &name)?;
+        let output_schema = extract_optional_schema(obj, "outputSchema", &name)?;
         let annotations = match obj.get("annotations") {
             None | Some(JsonValue::Null) => None,
             Some(v) => {
@@ -248,15 +275,28 @@ fn parse_mcp_value(value: &JsonValue) -> Result<Catalog> {
                 }
             }
         };
+        let mut extra_metadata = BTreeMap::new();
+        for (k, v) in obj {
+            if !matches!(
+                k.as_str(),
+                "name" | "title" | "description" | "inputSchema" | "outputSchema" | "annotations"
+            ) {
+                extra_metadata.insert(k.clone(), v.clone());
+            }
+        }
 
         insert_unique_tool(
             &mut tools,
             ToolSpec {
                 name,
+                title,
                 description,
                 input_schema,
+                output_schema,
+                strict: None,
                 annotations,
                 policy: None,
+                extra_metadata,
             },
         )?;
     }
@@ -301,15 +341,39 @@ fn parse_openai_value(value: &JsonValue) -> Result<Catalog> {
         let name = extract_required_name(func_obj, "OpenAI", idx)?;
         let description = extract_optional_string(func_obj, "description", &name)?;
         let input_schema = extract_optional_schema(func_obj, "parameters", &name)?;
+        let strict = match func_obj.get("strict") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Bool(b)) => Some(*b),
+            Some(_) => {
+                return Err(Error::Schema(format!(
+                    "OpenAI tool `{name}` field `strict` must be a boolean"
+                )));
+            }
+        };
+        let mut extra_metadata = BTreeMap::new();
+        for (k, v) in func_obj {
+            if !matches!(k.as_str(), "name" | "description" | "parameters" | "strict") {
+                extra_metadata.insert(format!("function.{k}"), v.clone());
+            }
+        }
+        for (k, v) in obj {
+            if !matches!(k.as_str(), "type" | "function") {
+                extra_metadata.insert(k.clone(), v.clone());
+            }
+        }
 
         insert_unique_tool(
             &mut tools,
             ToolSpec {
                 name,
+                title: None,
                 description,
                 input_schema,
+                output_schema: None,
+                strict,
                 annotations: None,
                 policy: None,
+                extra_metadata,
             },
         )?;
     }
@@ -339,15 +403,25 @@ fn parse_anthropic_value(value: &JsonValue) -> Result<Catalog> {
         let name = extract_required_name(obj, "Anthropic", idx)?;
         let description = extract_optional_string(obj, "description", &name)?;
         let input_schema = extract_optional_schema(obj, "input_schema", &name)?;
+        let mut extra_metadata = BTreeMap::new();
+        for (k, v) in obj {
+            if !matches!(k.as_str(), "name" | "description" | "input_schema") {
+                extra_metadata.insert(k.clone(), v.clone());
+            }
+        }
 
         insert_unique_tool(
             &mut tools,
             ToolSpec {
                 name,
+                title: None,
                 description,
                 input_schema,
+                output_schema: None,
+                strict: None,
                 annotations: None,
                 policy: None,
+                extra_metadata,
             },
         )?;
     }
@@ -579,14 +653,18 @@ fn parse_manifest_tool_entry(table: &TomlTable, idx: usize) -> Result<ToolSpec> 
 
     Ok(ToolSpec {
         name: name.to_owned(),
+        title: None,
         description,
         input_schema: None,
+        output_schema: None,
+        strict: None,
         annotations: None,
         policy: if policy.is_empty() {
             None
         } else {
             Some(policy)
         },
+        extra_metadata: BTreeMap::new(),
     })
 }
 

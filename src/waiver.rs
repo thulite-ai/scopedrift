@@ -10,7 +10,8 @@ use crate::toml::{TomlTable, TomlValue, parse_toml};
 /// A single fail-closed waiver entry.
 ///
 /// Waivers only approve findings whose tool's canonical `after_sha256` exactly
-/// matches [`Waiver::after_sha256`]. If the tool mutates again, the hash
+/// matches [`Waiver::after_sha256`]. If `path` is specified, only findings at
+/// that exact field path are approved. If the tool mutates again, the hash
 /// mismatches and the waiver is automatically refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Waiver {
@@ -18,13 +19,15 @@ pub struct Waiver {
     pub tool: String,
     /// Exact finding classification being waived.
     pub finding_kind: FindingKind,
+    /// Optional exact field path scoping this approval (e.g. `inputSchema.properties.path.maxLength`).
+    pub path: Option<String>,
     /// Required 64-char lowercase hex SHA-256 digest of the tool after the change.
     pub after_sha256: String,
     /// Human-provided approval justification (required, non-empty).
     pub reason: String,
 }
 
-const ALLOWED_WAIVER_KEYS: [&str; 4] = ["tool", "finding_kind", "after_sha256", "reason"];
+const ALLOWED_WAIVER_KEYS: [&str; 5] = ["tool", "finding_kind", "path", "after_sha256", "reason"];
 
 /// Parses a TOML waiver file containing `[[waiver]]` entries.
 ///
@@ -85,10 +88,27 @@ fn parse_waiver_entry(table: &TomlTable, idx: usize) -> Result<Waiver> {
         )));
     }
     let reason = required_non_empty_string(table, "reason", idx)?;
+    let path = match table.get("path") {
+        None => None,
+        Some(TomlValue::String(s)) => {
+            if s.trim().is_empty() {
+                return Err(Error::Waiver(format!(
+                    "`[[waiver]]` entry {idx} field `path` cannot be empty"
+                )));
+            }
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Err(Error::Waiver(format!(
+                "`[[waiver]]` entry {idx} field `path` must be a string"
+            )));
+        }
+    };
 
     Ok(Waiver {
         tool,
         finding_kind,
+        path,
         after_sha256,
         reason,
     })
@@ -122,7 +142,8 @@ pub fn apply_waivers(report: &mut DiffReport, waivers: &[Waiver]) {
         let mut mismatched: Vec<&Waiver> = Vec::new();
 
         for w in waivers {
-            if w.tool == finding.tool && w.finding_kind == finding.kind {
+            let path_ok = w.path.as_deref().is_none_or(|p| p == finding.path);
+            if w.tool == finding.tool && w.finding_kind == finding.kind && path_ok {
                 if finding.after_sha256.as_deref() == Some(w.after_sha256.as_str()) {
                     exact_match = Some(w);
                     break;

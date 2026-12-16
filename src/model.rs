@@ -192,17 +192,20 @@ pub struct McpAnnotations {
     pub idempotent_hint: Option<bool>,
     /// Hint indicating the tool interacts with external/open-world entities.
     pub open_world_hint: Option<bool>,
+    /// Additional unmodeled annotation keys preserved fail-closed.
+    pub extra: BTreeMap<String, JsonValue>,
 }
 
 impl McpAnnotations {
     /// Returns `true` if no annotation fields are populated.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.title.is_none()
             && self.read_only_hint.is_none()
             && self.destructive_hint.is_none()
             && self.idempotent_hint.is_none()
             && self.open_world_hint.is_none()
+            && self.extra.is_empty()
     }
 
     /// Converts annotations to a canonical [`JsonValue::Object`].
@@ -223,6 +226,9 @@ impl McpAnnotations {
         }
         if let Some(v) = self.open_world_hint {
             map.insert(String::from("openWorldHint"), JsonValue::Bool(v));
+        }
+        for (k, v) in &self.extra {
+            map.insert(k.clone(), v.clone());
         }
         JsonValue::Object(map)
     }
@@ -253,6 +259,14 @@ impl McpAnnotations {
         ann.destructive_hint = parse_optional_bool(obj, "destructiveHint")?;
         ann.idempotent_hint = parse_optional_bool(obj, "idempotentHint")?;
         ann.open_world_hint = parse_optional_bool(obj, "openWorldHint")?;
+        for (k, v) in obj {
+            if !matches!(
+                k.as_str(),
+                "title" | "readOnlyHint" | "destructiveHint" | "idempotentHint" | "openWorldHint"
+            ) {
+                ann.extra.insert(k.clone(), v.clone());
+            }
+        }
         Ok(ann)
     }
 }
@@ -425,14 +439,22 @@ fn parse_json_optional_u64(obj: &BTreeMap<String, JsonValue>, key: &str) -> Resu
 pub struct ToolSpec {
     /// Unique tool name within its catalog.
     pub name: String,
+    /// Optional top-level human-readable tool title (MCP 2026-07-28 `title`).
+    pub title: Option<String>,
     /// Optional natural-language tool description.
     pub description: Option<String>,
     /// Optional canonicalized JSON Schema for tool input parameters.
     pub input_schema: Option<JsonValue>,
+    /// Optional canonicalized JSON Schema for structured tool output (MCP `outputSchema`).
+    pub output_schema: Option<JsonValue>,
+    /// Optional OpenAI strict-mode schema flag (`function.strict`).
+    pub strict: Option<bool>,
     /// Optional MCP tool annotations.
     pub annotations: Option<McpAnnotations>,
     /// Optional capability manifest policy.
     pub policy: Option<ManifestPolicy>,
+    /// Additional tool-level fields preserved fail-closed (`_meta`, `execution`, `icons`, etc.).
+    pub extra_metadata: BTreeMap<String, JsonValue>,
 }
 
 impl ToolSpec {
@@ -441,6 +463,9 @@ impl ToolSpec {
     pub fn to_canonical_json_value(&self) -> JsonValue {
         let mut map = BTreeMap::new();
         map.insert(String::from("name"), JsonValue::String(self.name.clone()));
+        if let Some(title) = &self.title {
+            map.insert(String::from("title"), JsonValue::String(title.clone()));
+        }
         if let Some(desc) = &self.description {
             map.insert(String::from("description"), JsonValue::String(desc.clone()));
         }
@@ -449,6 +474,15 @@ impl ToolSpec {
                 String::from("inputSchema"),
                 canonicalize_schema(schema.clone()),
             );
+        }
+        if let Some(out_schema) = &self.output_schema {
+            map.insert(
+                String::from("outputSchema"),
+                canonicalize_schema(out_schema.clone()),
+            );
+        }
+        if let Some(strict) = self.strict {
+            map.insert(String::from("strict"), JsonValue::Bool(strict));
         }
         if let Some(ann) = &self.annotations
             && !ann.is_empty()
@@ -459,6 +493,12 @@ impl ToolSpec {
             && !policy.is_empty()
         {
             map.insert(String::from("policy"), policy.to_canonical_json_value());
+        }
+        if !self.extra_metadata.is_empty() {
+            map.insert(
+                String::from("extra"),
+                JsonValue::Object(self.extra_metadata.clone()),
+            );
         }
         JsonValue::Object(map)
     }
@@ -473,6 +513,10 @@ impl ToolSpec {
     ///
     /// # Errors
     /// Returns [`Error::JsonParse`] or [`Error::Schema`] if the canonical JSON is invalid.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "canonical tool JSON parsing validates all MCP/OpenAI fields sequentially"
+    )]
     pub fn from_canonical_json(input: &str) -> Result<Self> {
         let value = parse_json(input)?;
         let Some(obj) = value.as_object() else {
@@ -490,6 +534,15 @@ impl ToolSpec {
                 "canonical tool `name` cannot be empty",
             )));
         }
+        let title = match obj.get("title") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(Error::Schema(String::from(
+                    "canonical tool `title` must be a string",
+                )));
+            }
+        };
         let description = match obj.get("description") {
             None | Some(JsonValue::Null) => None,
             Some(JsonValue::String(s)) => Some(s.clone()),
@@ -505,6 +558,24 @@ impl ToolSpec {
             Some(_) => {
                 return Err(Error::Schema(String::from(
                     "canonical tool `inputSchema` must be a JSON object",
+                )));
+            }
+        };
+        let output_schema = match obj.get("outputSchema") {
+            None | Some(JsonValue::Null) => None,
+            Some(v @ JsonValue::Object(_)) => Some(canonicalize_schema(v.clone())),
+            Some(_) => {
+                return Err(Error::Schema(String::from(
+                    "canonical tool `outputSchema` must be a JSON object",
+                )));
+            }
+        };
+        let strict = match obj.get("strict") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Bool(b)) => Some(*b),
+            Some(_) => {
+                return Err(Error::Schema(String::from(
+                    "canonical tool `strict` must be a boolean",
                 )));
             }
         };
@@ -530,12 +601,25 @@ impl ToolSpec {
                 }
             }
         };
+        let extra_metadata = match obj.get("extra") {
+            None | Some(JsonValue::Null) => BTreeMap::new(),
+            Some(JsonValue::Object(map)) => map.clone(),
+            Some(_) => {
+                return Err(Error::Schema(String::from(
+                    "canonical tool `extra` must be a JSON object",
+                )));
+            }
+        };
         Ok(Self {
             name: name.to_owned(),
+            title,
             description,
             input_schema,
+            output_schema,
+            strict,
             annotations,
             policy,
+            extra_metadata,
         })
     }
 

@@ -1,0 +1,23 @@
+{
+  "tools": [
+    {
+      "name": "read_file",
+      "description": "Read a workspace file.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "dry_run"],
+        "properties": {
+          "path": { "type": "string", "maxLength": 256 },
+          "mode": { "type": "string", "enum": ["read"] },
+          "dry_run": { "type": "boolean" }
+        }
+      }
+    }
+  ]
+}

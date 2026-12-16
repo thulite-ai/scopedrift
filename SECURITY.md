@@ -23,13 +23,27 @@ Only the latest release gets fixes.
   - Tool descriptions are treated as untrusted text: JSON output escapes all
     control characters and special characters; terminal output should not be
     interpreted by escape-sequence parsers.
-- **Lockfile integrity (`SCOPEDRIFT-LOCK-1`).** `verify` recomputes every
-  per-tool canonical SHA-256 digest and the whole-catalog digest from the
-  embedded canonical tool specs. Any lockfile tampering fails closed with
-  exit code 2.
+- **Lockfile integrity (`SCOPEDRIFT-LOCK-1`) and optional authenticity.**
+  `verify` recomputes every per-tool canonical SHA-256 digest and the
+  whole-catalog digest from the embedded canonical tool specs; this detects
+  file corruption and inconsistent edits and fails closed with exit code 2.
+  Because an unpinned lockfile can be rewritten consistently by an attacker
+  who controls the same filesystem or PR branch, cryptographic authenticity
+  requires pinning the lockfile hash out of band (`--expect-lock-sha256 HEX`)
+  or verifying a detached SSH signature (`--sig`, `--allowed-signers`,
+  `--principal`) delegated to OpenSSH `ssh-keygen -Y verify`.
 - **Fail-closed waivers.** Every waiver pins `(tool, finding_kind, after_sha256,
-  reason)`. If the tool mutates again, `after_sha256` mismatches and the waiver
-  is automatically refused.
+  reason)` and optionally a specific finding `path`. If the tool mutates again,
+  `after_sha256` mismatches and the waiver is automatically refused. In PR CI,
+  use `scopedrift git --waivers-from-base <path>` so a pull request cannot
+  self-approve its own capability widening.
+- **Incomplete pagination fails closed.** MCP `tools/list` snapshots containing
+  a non-null `nextCursor` (including `""`, per MCP 2026-07-28) or non-complete
+  `resultType` fail closed with exit code 2.
+- **Live stdio probe boundaries.** `scopedrift probe` enforces hard caps on
+  page count, line length, total session bytes, and wall-clock timeout. A clean
+  probe proves consistency only across the observed client identities and
+  repetitions; a malicious server can still fingerprint timing or environment.
 - **Safe Git invocation.** `scopedrift git` strictly validates `<base>..<head>`
   and `--path`, rejecting option-like strings starting with `-`, `..` path
   traversal, NUL/control bytes, and passes `--no-textconv --end-of-options ... --`

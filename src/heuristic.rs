@@ -8,6 +8,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::json::JsonValue;
+
 /// Outcome of comparing a tool or parameter description between two snapshots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DescriptionDelta {
@@ -103,6 +105,27 @@ pub fn analyze_description_change(before: Option<&str>, after: Option<&str>) -> 
     }
 }
 
+/// Decodes printable ASCII characters concealed inside Unicode TAG-block
+/// code points (`U+E0020..=U+E007E`), returning `None` if no TAG payload is
+/// present (Rashidi 2026, *Unicode TAG-Block Concealment in MCP*).
+#[must_use]
+pub fn decode_unicode_tag_payload(text: &str) -> Option<String> {
+    let mut decoded = String::new();
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if (0xE0020..=0xE007E).contains(&cp)
+            && let Some(ascii) = char::from_u32(cp - 0xE0000)
+        {
+            decoded.push(ascii);
+        }
+    }
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
 /// Scans a standalone newly introduced description (e.g., on an added tool or
 /// newly added parameter) and returns any suspicious heuristic reasons.
 #[must_use]
@@ -110,10 +133,58 @@ pub fn scan_new_description(text: &str) -> Vec<String> {
     collect_new_signals("", text)
 }
 
+/// Recursively inspects strings and object keys inside a JSON value for
+/// newly introduced prompt-injection cues or invisible Unicode smuggling.
+#[must_use]
+pub fn scan_json_value_delta(before: Option<&JsonValue>, after: &JsonValue) -> Vec<String> {
+    let before_joined = before.map(collect_json_strings_joined).unwrap_or_default();
+    let after_joined = collect_json_strings_joined(after);
+    collect_new_signals(&before_joined, &after_joined)
+}
+
+/// Recursively inspects all strings and object keys inside a newly introduced
+/// JSON value for prompt-injection cues or invisible Unicode smuggling.
+#[must_use]
+pub fn scan_new_json_value(value: &JsonValue) -> Vec<String> {
+    let joined = collect_json_strings_joined(value);
+    collect_new_signals("", &joined)
+}
+
+fn collect_json_strings_joined(value: &JsonValue) -> String {
+    fn walk(val: &JsonValue, out: &mut String) {
+        match val {
+            JsonValue::String(s) => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(s);
+            }
+            JsonValue::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            JsonValue::Object(map) => {
+                for (k, v) in map {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(k);
+                    walk(v, out);
+                }
+            }
+            JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}
+        }
+    }
+    let mut out = String::new();
+    walk(value, &mut out);
+    out
+}
+
 fn collect_new_signals(before: &str, after: &str) -> Vec<String> {
     let mut reasons = Vec::new();
 
-    // 1. Detect newly introduced invisible / bidi / Unicode-Tag smuggling characters.
+    // 1. Detect newly introduced invisible / bidi / Unicode-Tag / variation-selector smuggling.
     let before_inv = count_invisible_chars(before);
     let after_inv = count_invisible_chars(after);
     for (category, after_codes) in &after_inv {
@@ -141,6 +212,27 @@ fn collect_new_signals(before: &str, after: &str) -> Vec<String> {
         }
     }
 
+    // 1b. Decode hidden ASCII inside newly introduced Unicode TAG-block payloads
+    //     so approval views stay byte-faithful and cue scanning inspects hidden text.
+    let before_tag = decode_unicode_tag_payload(before).unwrap_or_default();
+    if let Some(after_tag) = decode_unicode_tag_payload(after)
+        && after_tag != before_tag
+    {
+        let preview = match after_tag.get(..120) {
+            Some(prefix) if after_tag.len() > 120 => format!("{prefix}..."),
+            _ => after_tag.clone(),
+        };
+        reasons.push(format!("decoded TAG payload: `{preview}`"));
+        let before_tag_clean = strip_invisible_and_normalize_for_cues(&before_tag);
+        let after_tag_clean = strip_invisible_and_normalize_for_cues(&after_tag);
+        for &cue in SUSPICIOUS_CUES {
+            if count_cue_matches(&after_tag_clean, cue) > count_cue_matches(&before_tag_clean, cue)
+            {
+                reasons.push(format!("hidden TAG cue `{cue}`"));
+            }
+        }
+    }
+
     // 2. Strip invisible characters and collapse whitespace runs before cue
     //    matching so zero-width splitting (`ig\u{200B}nore previous`) and
     //    multiline/tab spacing (`ignore\nprevious`) cannot evade cue detection.
@@ -158,8 +250,8 @@ fn collect_new_signals(before: &str, after: &str) -> Vec<String> {
     reasons
 }
 
-/// Classifies suspicious invisible, zero-width, bidi-override, and Unicode Tag
-/// characters used in prompt-injection smuggling.
+/// Classifies suspicious invisible, zero-width, bidi-override, variation-selector,
+/// and Unicode Tag characters used in prompt-injection smuggling.
 fn classify_invisible_char(ch: char) -> Option<&'static str> {
     let cp = ch as u32;
     match cp {
@@ -168,7 +260,7 @@ fn classify_invisible_char(ch: char) -> Option<&'static str> {
         }
         0x202A..=0x202E | 0x2066..=0x2069 => Some("bidi-override/isolate"),
         0xE0000..=0xE007F => Some("tag-block smuggling"),
-        0xE0100..=0xE01EF => Some("variation-selector smuggling"),
+        0xFE00..=0xFE0F | 0xE0100..=0xE01EF => Some("variation-selector smuggling"),
         _ => None,
     }
 }

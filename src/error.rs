@@ -36,6 +36,10 @@ pub enum Error {
     Lockfile(String),
     /// Unsafe Git argument or failed `git` invocation.
     Git(String),
+    /// Live MCP stdio probe failure, timeout, or protocol error.
+    Probe(String),
+    /// Lockfile digest pin mismatch or delegated SSH signature verification failure.
+    Signature(String),
     /// CLI usage or argument parsing error.
     Usage(String),
 }
@@ -58,6 +62,8 @@ impl fmt::Display for Error {
             Self::Waiver(msg) => write!(f, "waiver error: {msg}"),
             Self::Lockfile(msg) => write!(f, "lockfile error: {msg}"),
             Self::Git(msg) => write!(f, "git error: {msg}"),
+            Self::Probe(msg) => write!(f, "MCP probe error: {msg}"),
+            Self::Signature(msg) => write!(f, "signature/pin error: {msg}"),
             Self::Usage(msg) => write!(f, "usage error: {msg}"),
         }
     }
@@ -73,6 +79,8 @@ impl std::error::Error for Error {
             | Self::Waiver(_)
             | Self::Lockfile(_)
             | Self::Git(_)
+            | Self::Probe(_)
+            | Self::Signature(_)
             | Self::Usage(_) => None,
         }
     }

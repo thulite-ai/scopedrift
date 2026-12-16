@@ -1,0 +1,9 @@
+{
+  "tools": [
+    {
+      "name": "read_file",
+      "description": "Read a workspace or secret configuration file.",
+      "annotations": { "readOnlyHint": true }
+    }
+  ]
+}

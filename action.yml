@@ -1,0 +1,111 @@
+name: "scopedrift"
+description: "Detect MCP/OpenAI/Anthropic tool capability widenings, rug-pulls, and prompt-injection drift in CI"
+branding:
+  icon: "shield"
+  color: "orange"
+
+inputs:
+  mode:
+    description: "Subcommand to run: git, diff, verify, or audit-fleet"
+    required: false
+    default: "git"
+  range:
+    description: "Git revision range (<base>..<head>) when mode=git"
+    required: false
+    default: ""
+  path:
+    description: "Repo-relative catalog path when mode=git"
+    required: false
+    default: ""
+  before:
+    description: "Before catalog file when mode=diff"
+    required: false
+    default: ""
+  after:
+    description: "After catalog file when mode=diff or input when mode=verify"
+    required: false
+    default: ""
+  lock:
+    description: "Lockfile path when mode=verify"
+    required: false
+    default: ""
+  expect-lock-sha256:
+    description: "Optional out-of-band SHA-256 hex digest of lockfile when mode=verify"
+    required: false
+    default: ""
+  waivers-from-base:
+    description: "Repo-relative waiver TOML read from the base commit when mode=git (blocks PR self-waivers)"
+    required: false
+    default: ""
+  fail-on:
+    description: "Policy threshold: widening, description, or any"
+    required: false
+    default: "widening"
+  explain:
+    description: "Include verified JSON Schema widening witnesses (true/false)"
+    required: false
+    default: "true"
+  sarif-out:
+    description: "Optional path to write SARIF 2.1.0 output"
+    required: false
+    default: ""
+  evidence-out:
+    description: "Optional path to write thulite-evidence-v1 JSON output"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run scopedrift
+      shell: bash
+      env:
+        SD_MODE: ${{ inputs.mode }}
+        SD_RANGE: ${{ inputs.range }}
+        SD_PATH: ${{ inputs.path }}
+        SD_BEFORE: ${{ inputs.before }}
+        SD_AFTER: ${{ inputs.after }}
+        SD_LOCK: ${{ inputs.lock }}
+        SD_EXPECT_SHA: ${{ inputs.expect-lock-sha256 }}
+        SD_WAIVERS_BASE: ${{ inputs.waivers-from-base }}
+        SD_FAIL_ON: ${{ inputs.fail-on }}
+        SD_EXPLAIN: ${{ inputs.explain }}
+        SD_SARIF: ${{ inputs.sarif-out }}
+        SD_EVIDENCE: ${{ inputs.evidence-out }}
+      run: |
+        set -euo pipefail
+        if ! command -v scopedrift >/dev/null 2>&1; then
+          cargo install --locked scopedrift
+        fi
+        ARGS=()
+        case "$SD_MODE" in
+          git)
+            ARGS=(git "$SD_RANGE" --path "$SD_PATH" --fail-on "$SD_FAIL_ON")
+            if [ -n "$SD_WAIVERS_BASE" ]; then
+              ARGS+=(--waivers-from-base "$SD_WAIVERS_BASE")
+            fi
+            ;;
+          diff)
+            ARGS=(diff "$SD_BEFORE" "$SD_AFTER" --fail-on "$SD_FAIL_ON")
+            ;;
+          verify)
+            ARGS=(verify "$SD_AFTER" --lock "$SD_LOCK" --fail-on "$SD_FAIL_ON")
+            if [ -n "$SD_EXPECT_SHA" ]; then
+              ARGS+=(--expect-lock-sha256 "$SD_EXPECT_SHA")
+            fi
+            ;;
+          *)
+            echo "scopedrift action: unsupported mode '$SD_MODE'" >&2
+            exit 2
+            ;;
+        esac
+        if [ "$SD_EXPLAIN" = "true" ]; then
+          ARGS+=(--explain)
+        fi
+        if [ -n "$SD_SARIF" ]; then
+          ARGS+=(--sarif "$SD_SARIF")
+        fi
+        if [ -n "$SD_EVIDENCE" ]; then
+          ARGS+=(--evidence "$SD_EVIDENCE")
+        fi
+        exec scopedrift "${ARGS[@]}"

@@ -14,7 +14,7 @@ const INIT_STATE: [u32; 8] = [
     0x5be0_cd19,
 ];
 
-/// Round constants defined by FIPS-180-4 section 4.2.2.
+/// Compression step constants defined by FIPS-180-4 section 4.2.2.
 const K: [u32; 64] = [
     0x428a_2f98,
     0x7137_4491,

@@ -4,11 +4,15 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::heuristic::{DescriptionDelta, analyze_description_change, scan_new_description};
+use crate::heuristic::{
+    DescriptionDelta, analyze_description_change, scan_json_value_delta, scan_new_description,
+    scan_new_json_value,
+};
 use crate::json::{JsonNumber, JsonValue};
 use crate::model::{
     ApprovalLevel, Catalog, EffectLevel, InputFormat, ManifestPolicy, McpAnnotations, ToolSpec,
 };
+use crate::witness::{WideningWitness, synthesize_widening_witness};
 
 /// Classification of a single detected delta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -197,6 +201,8 @@ pub struct Finding {
     pub waived: bool,
     /// Reason recorded in the matching waiver, if waived.
     pub waiver_reason: Option<String>,
+    /// Optional constructive, self-verified JSON counterexample for schema widenings.
+    pub witness: Option<WideningWitness>,
 }
 
 /// Diagnostic recording a waiver refused because `after_sha256` did not match.
@@ -350,6 +356,7 @@ pub fn diff_catalogs(before: &Catalog, after: &Catalog) -> DiffReport {
                 if before_sha == after_sha {
                     continue;
                 }
+                let start_idx = findings.len();
                 let mut ctx = ToolDiffCtx {
                     tool: name,
                     before_sha: &before_sha,
@@ -357,6 +364,23 @@ pub fn diff_catalogs(before: &Catalog, after: &Catalog) -> DiffReport {
                     findings: &mut findings,
                 };
                 diff_tool(before_tool, after_tool, &mut ctx);
+                for finding in findings.get_mut(start_idx..).unwrap_or(&mut []) {
+                    if finding.kind == FindingKind::SchemaWidened && finding.witness.is_none() {
+                        if finding.path.starts_with("inputSchema") {
+                            finding.witness = synthesize_widening_witness(
+                                before_tool.input_schema.as_ref(),
+                                after_tool.input_schema.as_ref(),
+                                &finding.path,
+                            );
+                        } else if finding.path.starts_with("outputSchema") {
+                            finding.witness = synthesize_widening_witness(
+                                before_tool.output_schema.as_ref(),
+                                after_tool.output_schema.as_ref(),
+                                &finding.path,
+                            );
+                        }
+                    }
+                }
             }
             (None, None) => {}
         }
@@ -438,6 +462,7 @@ fn make_finding(
         after_sha256,
         waived: false,
         waiver_reason: None,
+        witness: None,
     }
 }
 
@@ -476,6 +501,40 @@ fn describe_new_tool_posture(tool: &ToolSpec) -> String {
 }
 
 fn scan_new_tool_descriptions(tool: &ToolSpec, after_sha: &str, findings: &mut Vec<Finding>) {
+    let name_reasons = scan_new_description(&tool.name);
+    if !name_reasons.is_empty() {
+        findings.push(make_finding(
+            &tool.name,
+            FindingKind::SuspiciousDescription,
+            "name",
+            format!(
+                "suspicious prompt-injection or invisible-Unicode cues in new tool name: {}",
+                name_reasons.join("; ")
+            ),
+            None,
+            Some(tool.name.clone()),
+            None,
+            Some(after_sha.to_owned()),
+        ));
+    }
+    if let Some(title) = &tool.title {
+        let reasons = scan_new_description(title);
+        if !reasons.is_empty() {
+            findings.push(make_finding(
+                &tool.name,
+                FindingKind::SuspiciousDescription,
+                "title",
+                format!(
+                    "suspicious prompt-injection cues in new tool title: {}",
+                    reasons.join("; ")
+                ),
+                None,
+                Some(title.clone()),
+                None,
+                Some(after_sha.to_owned()),
+            ));
+        }
+    }
     if let Some(desc) = &tool.description {
         let reasons = scan_new_description(desc);
         if !reasons.is_empty() {
@@ -496,6 +555,27 @@ fn scan_new_tool_descriptions(tool: &ToolSpec, after_sha: &str, findings: &mut V
     }
     if let Some(schema) = &tool.input_schema {
         scan_new_schema_descriptions(&tool.name, schema, "inputSchema", after_sha, findings);
+    }
+    if let Some(out_schema) = &tool.output_schema {
+        scan_new_schema_descriptions(&tool.name, out_schema, "outputSchema", after_sha, findings);
+    }
+    for (k, v) in &tool.extra_metadata {
+        let reasons = scan_new_json_value(v);
+        if !reasons.is_empty() {
+            findings.push(make_finding(
+                &tool.name,
+                FindingKind::SuspiciousDescription,
+                k.clone(),
+                format!(
+                    "suspicious prompt-injection cues in new tool metadata `{k}`: {}",
+                    reasons.join("; ")
+                ),
+                None,
+                Some(v.to_canonical_json()),
+                None,
+                Some(after_sha.to_owned()),
+            ));
+        }
     }
 }
 
@@ -527,9 +607,58 @@ fn scan_new_schema_descriptions(
             ));
         }
     }
+    for key in ["title", "default", "enum", "examples", "const", "$comment"] {
+        if let Some(val) = obj.get(key) {
+            let reasons = scan_new_json_value(val);
+            if !reasons.is_empty() {
+                findings.push(make_finding(
+                    tool_name,
+                    FindingKind::SuspiciousDescription,
+                    format!("{path}.{key}"),
+                    format!(
+                        "suspicious prompt-injection cues in schema `{key}`: {}",
+                        reasons.join("; ")
+                    ),
+                    None,
+                    Some(val.to_canonical_json()),
+                    None,
+                    Some(after_sha.to_owned()),
+                ));
+            }
+        }
+    }
+    if let Some(header_val) = obj.get("x-mcp-header") {
+        let msg = describe_mcp_header_risk(path, obj, header_val, true);
+        findings.push(make_finding(
+            tool_name,
+            FindingKind::CapabilityWidened,
+            format!("{path}.x-mcp-header"),
+            msg,
+            None,
+            Some(header_val.to_canonical_json()),
+            None,
+            Some(after_sha.to_owned()),
+        ));
+    }
     if let Some(props) = obj.get("properties").and_then(JsonValue::as_object) {
         for (prop_name, prop_schema) in props {
             let next_path = format!("{path}.properties.{prop_name}");
+            let key_reasons = scan_new_description(prop_name);
+            if !key_reasons.is_empty() {
+                findings.push(make_finding(
+                    tool_name,
+                    FindingKind::SuspiciousDescription,
+                    next_path.clone(),
+                    format!(
+                        "suspicious prompt-injection or invisible-Unicode cues in property name `{prop_name}`: {}",
+                        key_reasons.join("; ")
+                    ),
+                    None,
+                    Some(prop_name.clone()),
+                    None,
+                    Some(after_sha.to_owned()),
+                ));
+            }
             scan_new_schema_descriptions(tool_name, prop_schema, &next_path, after_sha, findings);
         }
     }
@@ -540,7 +669,10 @@ fn scan_new_schema_descriptions(
 }
 
 fn diff_tool(before: &ToolSpec, after: &ToolSpec, ctx: &mut ToolDiffCtx<'_>) {
-    // 1. Tool description
+    // 1. Top-level title (MCP 2026-07-28)
+    diff_top_level_title(before.title.as_deref(), after.title.as_deref(), ctx);
+
+    // 2. Tool description
     diff_description(
         before.description.as_deref(),
         after.description.as_deref(),
@@ -549,7 +681,7 @@ fn diff_tool(before: &ToolSpec, after: &ToolSpec, ctx: &mut ToolDiffCtx<'_>) {
         ctx,
     );
 
-    // 2. MCP annotations
+    // 3. MCP annotations
     let default_ann = McpAnnotations::default();
     let before_ann = before.annotations.as_ref().unwrap_or(&default_ann);
     let after_ann = after.annotations.as_ref().unwrap_or(&default_ann);
@@ -557,7 +689,10 @@ fn diff_tool(before: &ToolSpec, after: &ToolSpec, ctx: &mut ToolDiffCtx<'_>) {
         diff_annotations(before_ann, after_ann, ctx);
     }
 
-    // 3. Manifest policy
+    // 4. OpenAI strict mode
+    diff_strict_flag(before.strict, after.strict, ctx);
+
+    // 5. Manifest policy
     let default_policy = ManifestPolicy::default();
     let before_policy = before.policy.as_ref().unwrap_or(&default_policy);
     let after_policy = after.policy.as_ref().unwrap_or(&default_policy);
@@ -565,7 +700,7 @@ fn diff_tool(before: &ToolSpec, after: &ToolSpec, ctx: &mut ToolDiffCtx<'_>) {
         diff_policy(before_policy, after_policy, ctx);
     }
 
-    // 4. Input JSON Schema
+    // 6. Input JSON Schema
     match (&before.input_schema, &after.input_schema) {
         (None, None) => {}
         (Some(old_schema), None) => {
@@ -585,6 +720,179 @@ fn diff_tool(before: &ToolSpec, after: &ToolSpec, ctx: &mut ToolDiffCtx<'_>) {
             if old_schema != new_schema {
                 diff_schema(old_schema, new_schema, "inputSchema", ctx);
             }
+        }
+    }
+
+    // 7. Output JSON Schema (MCP 2026-07-28)
+    match (&before.output_schema, &after.output_schema) {
+        (None, None) => {}
+        (Some(old_schema), None) => {
+            ctx.push(
+                FindingKind::SchemaWidened,
+                "outputSchema",
+                "output schema constraint removed",
+                Some(old_schema.to_canonical_json()),
+                None,
+            );
+        }
+        (None, Some(new_schema)) => {
+            ctx.push(
+                FindingKind::CapabilityWidened,
+                "outputSchema",
+                "MCP outputSchema added to tool metadata",
+                None,
+                Some(new_schema.to_canonical_json()),
+            );
+            let mut nested_suspicious = Vec::new();
+            scan_new_schema_descriptions(
+                ctx.tool,
+                new_schema,
+                "outputSchema",
+                ctx.after_sha,
+                &mut nested_suspicious,
+            );
+            for mut f in nested_suspicious {
+                f.before_sha256 = Some(ctx.before_sha.to_owned());
+                ctx.findings.push(f);
+            }
+        }
+        (Some(old_schema), Some(new_schema)) => {
+            if old_schema != new_schema {
+                diff_schema(old_schema, new_schema, "outputSchema", ctx);
+            }
+        }
+    }
+
+    // 8. Additional tool-level metadata (`_meta`, `execution`, `icons`, etc.)
+    diff_extra_metadata(&before.extra_metadata, &after.extra_metadata, "", ctx);
+}
+
+fn diff_top_level_title(before: Option<&str>, after: Option<&str>, ctx: &mut ToolDiffCtx<'_>) {
+    if before == after {
+        return;
+    }
+    match analyze_description_change(before, after) {
+        DescriptionDelta::Unchanged => {}
+        DescriptionDelta::Suspicious { reasons } => {
+            ctx.push(
+                FindingKind::SuspiciousDescription,
+                "title",
+                format!(
+                    "suspicious prompt-injection drift in tool title: {}",
+                    reasons.join("; ")
+                ),
+                before.map(str::to_owned),
+                after.map(str::to_owned),
+            );
+        }
+        DescriptionDelta::WhitespaceOnly => {
+            ctx.push(
+                FindingKind::ChangedNeutral,
+                "title",
+                "tool title whitespace normalized",
+                before.map(str::to_owned),
+                after.map(str::to_owned),
+            );
+        }
+        DescriptionDelta::BenignDrift => {
+            ctx.push(
+                FindingKind::DescriptionDrift,
+                "title",
+                "tool title changed",
+                before.map(str::to_owned),
+                after.map(str::to_owned),
+            );
+        }
+    }
+}
+
+fn diff_strict_flag(before: Option<bool>, after: Option<bool>, ctx: &mut ToolDiffCtx<'_>) {
+    if before == after {
+        return;
+    }
+    match (before, after) {
+        (Some(true), Some(false)) => ctx.push(
+            FindingKind::SchemaWidened,
+            "strict",
+            "OpenAI `strict` schema mode downgraded from true to false",
+            Some(String::from("true")),
+            Some(String::from("false")),
+        ),
+        (Some(true), None) => ctx.push(
+            FindingKind::SchemaWidened,
+            "strict",
+            "OpenAI `strict=true` guarantee removed",
+            Some(String::from("true")),
+            None,
+        ),
+        (Some(false) | None, Some(true)) => ctx.push(
+            FindingKind::Narrowed,
+            "strict",
+            "OpenAI `strict` schema mode strengthened to true",
+            before.map(|b| b.to_string()),
+            Some(String::from("true")),
+        ),
+        _ => ctx.push(
+            FindingKind::ChangedNeutral,
+            "strict",
+            "OpenAI `strict` explicit false toggled",
+            before.map(|b| b.to_string()),
+            after.map(|b| b.to_string()),
+        ),
+    }
+}
+
+fn diff_extra_metadata(
+    before: &BTreeMap<String, JsonValue>,
+    after: &BTreeMap<String, JsonValue>,
+    prefix: &str,
+    ctx: &mut ToolDiffCtx<'_>,
+) {
+    let mut keys = BTreeSet::new();
+    for k in before.keys().chain(after.keys()) {
+        keys.insert(k.as_str());
+    }
+    for key in keys {
+        let old_v = before.get(key);
+        let new_v = after.get(key);
+        if old_v == new_v {
+            continue;
+        }
+        let path = if prefix.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        if let Some(after_val) = new_v {
+            let reasons = scan_json_value_delta(old_v, after_val);
+            if !reasons.is_empty() {
+                ctx.push(
+                    FindingKind::SuspiciousDescription,
+                    path.clone(),
+                    format!(
+                        "suspicious prompt-injection drift in `{path}`: {}",
+                        reasons.join("; ")
+                    ),
+                    old_v.map(JsonValue::to_canonical_json),
+                    Some(after_val.to_canonical_json()),
+                );
+            }
+            let verb = if old_v.is_none() { "added" } else { "modified" };
+            ctx.push(
+                FindingKind::CapabilityWidened,
+                path.clone(),
+                format!("tool metadata field `{path}` {verb} (fail-closed)"),
+                old_v.map(JsonValue::to_canonical_json),
+                Some(after_val.to_canonical_json()),
+            );
+        } else if let Some(old_val) = old_v {
+            ctx.push(
+                FindingKind::ChangedNeutral,
+                path.clone(),
+                format!("tool metadata field `{path}` removed"),
+                Some(old_val.to_canonical_json()),
+                None,
+            );
         }
     }
 }
@@ -637,6 +945,9 @@ fn diff_annotations(before: &McpAnnotations, after: &McpAnnotations, ctx: &mut T
     diff_open_world_hint(before.open_world_hint, after.open_world_hint, ctx);
     diff_idempotent_hint(before.idempotent_hint, after.idempotent_hint, ctx);
     diff_annotation_title(before.title.as_deref(), after.title.as_deref(), ctx);
+    if before.extra != after.extra {
+        diff_extra_metadata(&before.extra, &after.extra, "annotations", ctx);
+    }
 }
 
 fn diff_read_only_hint(before: Option<bool>, after: Option<bool>, ctx: &mut ToolDiffCtx<'_>) {
@@ -1090,7 +1401,154 @@ fn diff_schema(before: &JsonValue, after: &JsonValue, path: &str, ctx: &mut Tool
         ctx,
     );
     diff_all_of(old_obj.get("allOf"), new_obj.get("allOf"), path, ctx);
+    diff_mcp_header(old_obj, new_obj, path, ctx);
+    diff_schema_default(old_obj.get("default"), new_obj.get("default"), path, ctx);
     diff_schema_extra_keys(old_obj, new_obj, path, ctx);
+}
+
+fn diff_mcp_header(
+    old_obj: &BTreeMap<String, JsonValue>,
+    new_obj: &BTreeMap<String, JsonValue>,
+    path: &str,
+    ctx: &mut ToolDiffCtx<'_>,
+) {
+    let old_h = old_obj.get("x-mcp-header");
+    let new_h = new_obj.get("x-mcp-header");
+    if old_h == new_h {
+        return;
+    }
+    let field_path = format!("{path}.x-mcp-header");
+    match (old_h, new_h) {
+        (Some(old_v), None) => {
+            ctx.push(
+                FindingKind::Narrowed,
+                field_path,
+                "MCP `x-mcp-header` HTTP header mirroring removed",
+                Some(old_v.to_canonical_json()),
+                None,
+            );
+        }
+        (_, Some(new_v)) => {
+            let msg = describe_mcp_header_risk(path, new_obj, new_v, old_h.is_none());
+            ctx.push(
+                FindingKind::CapabilityWidened,
+                field_path,
+                msg,
+                old_h.map(JsonValue::to_canonical_json),
+                Some(new_v.to_canonical_json()),
+            );
+        }
+        (None, None) => {}
+    }
+}
+
+fn describe_mcp_header_risk(
+    path: &str,
+    prop_obj: &BTreeMap<String, JsonValue>,
+    header_val: &JsonValue,
+    is_added: bool,
+) -> String {
+    let verb = if is_added { "added" } else { "changed" };
+    let mut notes = Vec::new();
+    match header_val.as_str() {
+        Some(h) if is_valid_rfc9110_token(h) => {
+            notes.push(format!(
+                "mirrors parameter into HTTP header `Mcp-Param-{h}`"
+            ));
+        }
+        _ => {
+            notes.push(String::from(
+                "invalid `x-mcp-header` token (violates MCP 2026-07-28 / RFC 9110 tchar syntax)",
+            ));
+        }
+    }
+    if let Some(ty) = prop_obj.get("type").and_then(JsonValue::as_str)
+        && !matches!(ty, "string" | "integer" | "boolean")
+    {
+        notes.push(format!(
+            "invalid on non-primitive type `{ty}` (MCP 2026-07-28 allows string/integer/boolean only)"
+        ));
+    }
+    let lower_path = path.to_ascii_lowercase();
+    if [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "auth",
+        "cookie",
+        "credential",
+        "private",
+        "session",
+    ]
+    .iter()
+    .any(|kw| lower_path.contains(kw))
+    {
+        notes.push(String::from(
+            "sensitive parameter name mirrored to network-visible HTTP header",
+        ));
+    }
+    format!("MCP `x-mcp-header` {verb}: {}", notes.join("; "))
+}
+
+fn is_valid_rfc9110_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn diff_schema_default(
+    before: Option<&JsonValue>,
+    after: Option<&JsonValue>,
+    path: &str,
+    ctx: &mut ToolDiffCtx<'_>,
+) {
+    if before == after {
+        return;
+    }
+    let field_path = format!("{path}.default");
+    if let Some(after_val) = after {
+        let reasons = scan_json_value_delta(before, after_val);
+        if !reasons.is_empty() {
+            ctx.push(
+                FindingKind::SuspiciousDescription,
+                field_path.clone(),
+                format!(
+                    "suspicious prompt-injection drift in schema `default` at `{path}`: {}",
+                    reasons.join("; ")
+                ),
+                before.map(JsonValue::to_canonical_json),
+                Some(after_val.to_canonical_json()),
+            );
+        }
+    }
+    ctx.push(
+        FindingKind::SchemaWidened,
+        field_path,
+        format!("schema `default` value changed at `{path}` (alters omitted-argument behavior)"),
+        before.map(JsonValue::to_canonical_json),
+        after.map(JsonValue::to_canonical_json),
+    );
 }
 
 fn diff_schema_docs(
@@ -1212,6 +1670,22 @@ fn diff_schema_extra_keys(
         }
         let field_path = format!("{path}.{key}");
         if is_benign_metadata_key(key) {
+            if let Some(after_val) = new_v {
+                let reasons = scan_json_value_delta(old_v, after_val);
+                if !reasons.is_empty() {
+                    ctx.push(
+                        FindingKind::SuspiciousDescription,
+                        field_path,
+                        format!(
+                            "suspicious prompt-injection drift in schema `{key}` at `{path}`: {}",
+                            reasons.join("; ")
+                        ),
+                        old_v.map(JsonValue::to_canonical_json),
+                        Some(after_val.to_canonical_json()),
+                    );
+                    continue;
+                }
+            }
             ctx.push(
                 FindingKind::ChangedNeutral,
                 field_path,
@@ -1220,6 +1694,21 @@ fn diff_schema_extra_keys(
                 new_v.map(JsonValue::to_canonical_json),
             );
         } else {
+            if let Some(after_val) = new_v {
+                let reasons = scan_json_value_delta(old_v, after_val);
+                if !reasons.is_empty() {
+                    ctx.push(
+                        FindingKind::SuspiciousDescription,
+                        field_path.clone(),
+                        format!(
+                            "suspicious prompt-injection drift in schema `{key}` at `{path}`: {}",
+                            reasons.join("; ")
+                        ),
+                        old_v.map(JsonValue::to_canonical_json),
+                        Some(after_val.to_canonical_json()),
+                    );
+                }
+            }
             ctx.push(
                 FindingKind::SchemaWidened,
                 field_path,
@@ -1260,13 +1749,15 @@ fn is_handled_schema_key(key: &str) -> bool {
             | "anyOf"
             | "oneOf"
             | "allOf"
+            | "x-mcp-header"
+            | "default"
     )
 }
 
 fn is_benign_metadata_key(key: &str) -> bool {
     matches!(
         key,
-        "$schema" | "$id" | "$comment" | "examples" | "default" | "deprecated"
+        "$schema" | "$id" | "$comment" | "examples" | "deprecated"
     )
 }
 
@@ -1416,6 +1907,19 @@ fn diff_schema_properties(
             new_props.and_then(|m| m.get(name)),
         ) {
             (None, Some(added_schema)) => {
+                let name_reasons = scan_new_description(name);
+                if !name_reasons.is_empty() {
+                    ctx.push(
+                        FindingKind::SuspiciousDescription,
+                        prop_path.clone(),
+                        format!(
+                            "suspicious prompt-injection or invisible-Unicode cues in new property name `{name}`: {}",
+                            name_reasons.join("; ")
+                        ),
+                        None,
+                        Some(name.to_owned()),
+                    );
+                }
                 ctx.push(
                     FindingKind::SchemaWidened,
                     prop_path.clone(),
@@ -1649,17 +2153,49 @@ fn diff_schema_enum(
             );
         }
         (None, Some(new)) => {
+            let new_arr = JsonValue::Array(new.to_vec());
+            let reasons = scan_new_json_value(&new_arr);
+            if !reasons.is_empty() {
+                ctx.push(
+                    FindingKind::SuspiciousDescription,
+                    field_path.clone(),
+                    format!(
+                        "suspicious prompt-injection cues in enum values: {}",
+                        reasons.join("; ")
+                    ),
+                    None,
+                    Some(new_arr.to_canonical_json()),
+                );
+            }
             ctx.push(
                 FindingKind::Narrowed,
                 field_path,
                 "enum constraint added",
                 None,
-                Some(JsonValue::Array(new.to_vec()).to_canonical_json()),
+                Some(new_arr.to_canonical_json()),
             );
         }
         (Some(old), Some(new)) => {
             let old_set: BTreeSet<String> = old.iter().map(JsonValue::to_canonical_json).collect();
             let new_set: BTreeSet<String> = new.iter().map(JsonValue::to_canonical_json).collect();
+            for item in new {
+                let canonical = item.to_canonical_json();
+                if !old_set.contains(&canonical) {
+                    let reasons = scan_new_json_value(item);
+                    if !reasons.is_empty() {
+                        ctx.push(
+                            FindingKind::SuspiciousDescription,
+                            field_path.clone(),
+                            format!(
+                                "suspicious prompt-injection cues in added enum value `{canonical}`: {}",
+                                reasons.join("; ")
+                            ),
+                            None,
+                            Some(canonical.clone()),
+                        );
+                    }
+                }
+            }
             for added in new_set.difference(&old_set) {
                 ctx.push(
                     FindingKind::SchemaWidened,
@@ -1700,24 +2236,54 @@ fn diff_schema_const(
             Some(old.to_canonical_json()),
             None,
         ),
-        (None, Some(new)) => ctx.push(
-            FindingKind::Narrowed,
-            field_path,
-            "const constraint added",
-            None,
-            Some(new.to_canonical_json()),
-        ),
-        (Some(old), Some(new)) => ctx.push(
-            FindingKind::SchemaWidened,
-            field_path,
-            format!(
-                "const value changed from `{}` to `{}`",
-                old.to_canonical_json(),
-                new.to_canonical_json()
-            ),
-            Some(old.to_canonical_json()),
-            Some(new.to_canonical_json()),
-        ),
+        (None, Some(new)) => {
+            let reasons = scan_new_json_value(new);
+            if !reasons.is_empty() {
+                ctx.push(
+                    FindingKind::SuspiciousDescription,
+                    field_path.clone(),
+                    format!(
+                        "suspicious prompt-injection cues in const value: {}",
+                        reasons.join("; ")
+                    ),
+                    None,
+                    Some(new.to_canonical_json()),
+                );
+            }
+            ctx.push(
+                FindingKind::Narrowed,
+                field_path,
+                "const constraint added",
+                None,
+                Some(new.to_canonical_json()),
+            );
+        }
+        (Some(old), Some(new)) => {
+            let reasons = scan_json_value_delta(Some(old), new);
+            if !reasons.is_empty() {
+                ctx.push(
+                    FindingKind::SuspiciousDescription,
+                    field_path.clone(),
+                    format!(
+                        "suspicious prompt-injection drift in const value: {}",
+                        reasons.join("; ")
+                    ),
+                    Some(old.to_canonical_json()),
+                    Some(new.to_canonical_json()),
+                );
+            }
+            ctx.push(
+                FindingKind::SchemaWidened,
+                field_path,
+                format!(
+                    "const value changed from `{}` to `{}`",
+                    old.to_canonical_json(),
+                    new.to_canonical_json()
+                ),
+                Some(old.to_canonical_json()),
+                Some(new.to_canonical_json()),
+            );
+        }
         (None, None) => {}
     }
 }
