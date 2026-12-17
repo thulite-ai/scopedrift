@@ -36,6 +36,38 @@ function unusualCharacters(text) {
   return `Not plain ASCII: ${names.join(", ")}${more}`;
 }
 
+function compactWitnessExample(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    const compact = (value) => {
+      if (typeof value === "string") {
+        const chars = [...value];
+        if (chars.length <= 64) return value;
+        const first = chars[0];
+        if (chars.every((c) => c === first) && /^[\x21-\x7e]$/.test(first) && !/["'\\]/.test(first)) {
+          return `${first.repeat(12)}... (${chars.length}x '${first}')`;
+        }
+        return `${chars.slice(0, 32).join("")}... (${chars.length} chars)`;
+      }
+      if (Array.isArray(value)) {
+        if (value.length <= 8) return value.map(compact);
+        return [...value.slice(0, 3).map(compact), `... (${value.length} items total)`];
+      }
+      if (value && typeof value === "object") {
+        const entries = Object.entries(value);
+        const kept = entries.length <= 16 ? entries : entries.slice(0, 8);
+        const out = Object.fromEntries(kept.map(([k, v]) => [k, compact(v)]));
+        if (entries.length > 16) out["..."] = `(${entries.length} keys total)`;
+        return out;
+      }
+      return value;
+    };
+    return JSON.stringify(compact(parsed));
+  } catch {
+    return raw.length > 400 ? `${raw.slice(0, 400)}... (${raw.length} characters)` : raw;
+  }
+}
+
 function renderWitness({ status, example, explanation }) {
   const verified = status === "verified";
   const box = element(
@@ -45,8 +77,7 @@ function renderWitness({ status, example, explanation }) {
     verified ? " rejected before, accepted now" : `: ${explanation}`,
   );
   if (example) {
-    const shown = example.length > 400 ? `${example.slice(0, 400)}… (${example.length} characters)` : example;
-    box.append(element("pre", "", shown));
+    box.append(element("pre", "", compactWitnessExample(example)));
   }
   return box;
 }
