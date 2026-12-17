@@ -349,7 +349,7 @@ fn table<'a>(all: &'a [Table], name: &str) -> &'a Table {
     first
 }
 
-const ALLOWED_TABLES: [&str; 10] = [
+const ALLOWED_TABLES: [&str; 11] = [
     "",
     "workspace",
     "workspace.lints.rust",
@@ -358,6 +358,7 @@ const ALLOWED_TABLES: [&str; 10] = [
     "profile.dev",
     "profile.test",
     "package",
+    "package.metadata.binstall",
     "lints.rust",
     "lints.clippy",
 ];
@@ -412,6 +413,14 @@ fn manifest_problem(manifest: &str) -> Option<String> {
                         && !ALLOWED_PACKAGE_KEYS.contains(&key)
                     {
                         return Some(format!("[package] key `{key}` is not allowed"));
+                    }
+                }
+            }
+            // Where `cargo binstall` finds the release archives; cargo ignores it.
+            "package.metadata.binstall" => {
+                for line in &t.lines {
+                    if !matches!(key_of(line), Some("pkg-url" | "bin-dir" | "pkg-fmt")) {
+                        return Some(format!("[package.metadata.binstall] key {line}"));
                     }
                 }
             }

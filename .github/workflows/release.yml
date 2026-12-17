@@ -1,0 +1,151 @@
+name: Release
+
+# Builds the `scopedrift` binary on a native runner for each target, packs a
+# reproducible tarball (sorted entries, fixed owner, the commit's timestamp,
+# gzip without a name or time) and writes one SHA256SUMS over them all.
+# A `v*` tag publishes a GitHub Release with the tarballs and SHA256SUMS; a
+# manual run (workflow_dispatch, even against a tag) only uploads them as
+# workflow artifacts. The archive name and its one top-level folder must match
+# [package.metadata.binstall] in Cargo.toml.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      BINS: scopedrift
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.99.1
+          components: rustfmt, clippy
+          targets: ${{ matrix.target }}
+
+      - name: Name the archive (a tag must match the Cargo.toml version)
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(cargo pkgid --locked --offline)
+          version="v${version##*[#@]}"
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            version="dev-$(git rev-parse --short=12 HEAD)"
+          elif [ "$GITHUB_REF_NAME" != "$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml $version" >&2
+            exit 1
+          fi
+          echo "ARCHIVE=scopedrift-${version}-${TARGET}" >> "$GITHUB_ENV"
+
+      - name: Tests (offline)
+        run: cargo test --workspace --locked --offline
+
+      - name: Release build & binary path scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          # When several prefixes match, rustc applies the last: general ones first.
+          sep=$'\037'
+          flags="--remap-path-prefix=$HOME=~"
+          flags+="${sep}--remap-path-prefix=$(pwd -P)=."
+          commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
+          flags+="${sep}--remap-path-prefix=$(rustc --print sysroot)/lib/rustlib/src/rust=/rustc/$commit"
+          CARGO_ENCODED_RUSTFLAGS=$flags \
+            cargo build --release --locked --offline --target "$TARGET"
+          for bin in $BINS; do
+            if strings -a "target/$TARGET/release/$bin" | grep -F -e "$HOME"; then
+              echo "$bin holds a home path" >&2
+              exit 1
+            fi
+          done
+
+      - name: Pack reproducible tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="dist/${ARCHIVE}"
+          mkdir -p "$stage"
+          for bin in $BINS; do cp "target/$TARGET/release/$bin" "$stage/"; done
+          cp LICENSE-APACHE LICENSE-MIT README.md SECURITY.md "$stage/"
+          epoch=$(git log -1 --format=%ct)
+          tar_bin=tar
+          if [ "$(uname)" = "Darwin" ]; then
+            command -v gtar >/dev/null 2>&1 || brew install gnu-tar
+            tar_bin=gtar
+          fi
+          (cd dist && "$tar_bin" --sort=name --mtime="@${epoch}" --owner=0 --group=0 \
+            --numeric-owner --mode='u+rwX,go+rX,go-w' -cf - "$ARCHIVE" | gzip -n -9 > "${ARCHIVE}.tar.gz")
+          rm -rf "$stage"
+          ls -l dist
+
+      - name: Run every binary from the unpacked archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf "dist/${ARCHIVE}.tar.gz" -C "$RUNNER_TEMP"
+          for bin in $BINS; do "$RUNNER_TEMP/$ARCHIVE/$bin" --help > /dev/null; done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: scopedrift-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: SHA256SUMS & GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: scopedrift-release
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tag pushes only)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" --verify-tag \
+            --title "scopedrift ${GITHUB_REF_NAME}" \
+            --notes "Prebuilt scopedrift binaries. Verify with: sha256sum -c SHA256SUMS --ignore-missing" \
+            ./*.tar.gz SHA256SUMS

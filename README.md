@@ -157,7 +157,9 @@ See [docs/REFERENCE.md](docs/REFERENCE.md) for all CLI flags, supported formats,
 5. **Probe consistency covers only observed sessions.** `scopedrift probe` detects equivocation across the tested client identities and repetitions. A server can still recognize the probe and behave for it: by timing, by environment, by the shape of its `initialize` request (empty `capabilities`, canonical key order, HTTP header order), or by callbacks such as `roots/list` that the probe leaves unanswered (it answers only `ping`).
 6. **Receipts are unsigned.** `thulite-evidence-v1` output is reproducible, not authenticated. Sign it separately if you need to know who produced it.
 
-## Building & verification
+## Install & verification
+
+Prebuilt binaries for Linux x86-64 and macOS (arm64 and x86-64) are published with `SHA256SUMS` on tagged GitHub Releases (`cargo binstall scopedrift` or `sha256sum -c SHA256SUMS --ignore-missing`), or build from source with `cargo install scopedrift`.
 
 ```sh
 cargo fmt --all --check
