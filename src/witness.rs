@@ -812,7 +812,8 @@ impl Validator {
             // Annotations and containers: no effect on validity once
             // references are inlined.
             "title" | "description" | "default" | "examples" | "deprecated" | "readOnly"
-            | "writeOnly" | "$comment" | "x-mcp-header" | "$defs" | "definitions" | "$id" => true,
+            | "writeOnly" | "$comment" | "x-mcp-header" | "$defs" | "definitions" => true,
+            "$id" => is_root,
             "$schema" => is_root && self.dialect != Dialect::Unknown,
             "type" => match val {
                 JsonValue::String(name) => is_type_name(name),

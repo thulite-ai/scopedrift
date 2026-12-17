@@ -41,7 +41,7 @@ Use `--format auto` (the default) or pin the input format with `--format mcp|ope
 1. **MCP `tools/list` JSON (`mcp`)**: `{"tools": [...]}` or JSON-RPC response `{"result": {"tools": [...]}}`. Preserves and diffs full MCP 2026-07-28 fields: `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations` (known + extra fields), `_meta`, `execution`, `icons`, `x-mcp-header`, and any unknown top-level tool keys. Rejects paginated responses carrying a non-null `nextCursor` (including `""`) or non-complete `resultType`.
 2. **OpenAI tool definitions (`openai`)**: `[{"type": "function", "function": {"name", "description", "strict", "parameters"}}]` (or wrapped in `{"tools": [...]}`). `strict: true -> false` is classified as `SCHEMA_WIDENED`.
 3. **Anthropic tool definitions (`anthropic`)**: `[{"name", "description", "input_schema"}]` (or wrapped in `{"tools": [...]}`).
-4. **Declarative capability manifests (`manifest`)**: TOML `[[tool]]` entries supporting `name`, `description`, `effect`, `approval`, `scopes`, `paths`, `egress`, `max_bytes`, and `max_calls`.
+4. **Declarative capability manifests (`manifest`)**: TOML `[[tool]]` entries supporting `name`, `description`, `effect`, `approval`, `scopes`, `paths`, `egress`, `max_bytes`, and `max_calls`. `scopes`, `paths`, and `egress` are explicit grant allowlists (omitting them grants none); `effect`, `approval`, `max_bytes`, and `max_calls` are upper bounds (omitting them leaves that bound unconstrained).
 5. **A2A Agent Card JSON (`a2a`)** requires nonempty string fields `name` and `url`, and a `skills` array. Each skill needs a unique nonempty string `id`. Mixed card and tool envelopes are rejected, including when the format is pinned.
 
 ### A2A Agent Cards

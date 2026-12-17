@@ -1969,10 +1969,10 @@ fn is_handled_schema_key(key: &str) -> bool {
 }
 
 fn is_benign_metadata_key(key: &str) -> bool {
-    matches!(
-        key,
-        "$schema" | "$id" | "$comment" | "examples" | "deprecated"
-    )
+    // `$schema` and `$id` are intentionally excluded: switching dialect can
+    // disable constraints (e.g., `unevaluatedProperties` under Draft-07) and
+    // shifting `$id` changes reference resolution, so both must fail closed.
+    matches!(key, "$comment" | "examples" | "deprecated")
 }
 
 fn extract_type_set(val: Option<&JsonValue>) -> Option<BTreeSet<String>> {

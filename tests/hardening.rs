@@ -1271,3 +1271,76 @@ fn changed_constant_witness_is_rechecked_against_both_schemas() {
         1
     );
 }
+
+#[test]
+fn schema_dialect_or_id_changes_fail_closed_as_widening() {
+    let tmp = TempDir::new("dialect-shift");
+    let cases = [
+        (
+            "downgrade-to-draft07",
+            r#"{"type":"object","properties":{"path":{"type":"string"}},"unevaluatedProperties":false}"#,
+            r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"path":{"type":"string"}},"unevaluatedProperties":false}"#,
+            "inputSchema.$schema",
+        ),
+        (
+            "drop-draft07",
+            r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"array","items":[{"type":"string"}],"additionalItems":false}"#,
+            r#"{"type":"array","items":[{"type":"string"}],"additionalItems":false}"#,
+            "inputSchema.$schema",
+        ),
+        (
+            "unknown-dialect",
+            r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
+            r#"{"$schema":"https://example.invalid/custom","type":"object","properties":{"path":{"type":"string"}}}"#,
+            "inputSchema.$schema",
+        ),
+        (
+            "nested-schema-keyword",
+            r#"{"type":"object","properties":{"nested":{"type":"object","unevaluatedProperties":false}}}"#,
+            r#"{"type":"object","properties":{"nested":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","unevaluatedProperties":false}}}"#,
+            "inputSchema.properties.nested.$schema",
+        ),
+        (
+            "id-change",
+            r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
+            r#"{"$id":"https://example.invalid/other","type":"object","properties":{"path":{"type":"string"}}}"#,
+            "inputSchema.$id",
+        ),
+    ];
+    for (label, parent_schema, child_schema, expected_path) in cases {
+        let report = diff_schemas(parent_schema, child_schema);
+        assert!(
+            report.has_violation(FailOn::Widening),
+            "{label} must fail widening gate: {:?}",
+            report.findings
+        );
+        find(&report, FindingKind::SchemaWidened, expected_path);
+
+        tmp.write(
+            &format!("{label}-parent.json"),
+            &catalog_text("d", parent_schema),
+        );
+        tmp.write(
+            &format!("{label}-child.json"),
+            &catalog_text("d", child_schema),
+        );
+        let ev = format!("{label}-ev.json");
+        let out = run_in(
+            &tmp.0,
+            &[
+                "check-attenuation",
+                &format!("{label}-parent.json"),
+                &format!("{label}-child.json"),
+                "--evidence",
+                &ev,
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label} check-attenuation must exit 1: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        check_receipt(&tmp.0.join(ev), "check-attenuation", "fail", 1);
+    }
+}
