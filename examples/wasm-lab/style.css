@@ -300,7 +300,7 @@ textarea:hover {
   padding: 14px 18px;
   border: 1px solid color-mix(in srgb, var(--state) 34%, var(--line));
   border-radius: 8px;
-  background: color-mix(in srgb, var(--state) 7%, var(--surface));
+  background: var(--surface);
 }
 
 .verdict p { margin: 0; }
@@ -403,7 +403,6 @@ textarea:hover {
   margin-top: 12px;
   padding: 12px 14px;
   border: 1px solid var(--line);
-  border-left: 2px solid var(--calcite-2);
   border-radius: 6px;
   background: rgb(0 0 0 / 0.55);
   font-size: 0.85rem;
@@ -416,7 +415,7 @@ textarea:hover {
 }
 
 .witness.undecided {
-  border-left-color: var(--open);
+  border-color: color-mix(in srgb, var(--open) 34%, var(--line));
 }
 
 .witness.undecided strong { color: var(--open); }
