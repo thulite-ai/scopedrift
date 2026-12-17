@@ -8,6 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::json::{JsonNumber, JsonValue};
+use crate::path::split_path;
+use crate::refs::{Dialect, resolve_local_refs};
 
 /// Maximum length of a synthesized witness string to avoid excessive allocations.
 const MAX_WITNESS_STR_LEN: usize = 4096;
@@ -47,73 +49,68 @@ pub struct WideningWitness {
     pub explanation: String,
 }
 
+/// Key used for a synthesized property that no schema declares.
+const UNDECLARED_KEY: &str = "__scopedrift_undeclared";
+
 /// Attempts to synthesize and self-verify a concrete JSON input rejected by
 /// `before_root` and accepted by `after_root` for a `SCHEMA_WIDENED` finding at
-/// `finding_path`.
+/// `finding_path` (with segments escaped as in [`crate::path`]).
+///
+/// Local `#/...` references are inlined first. If any reference in either
+/// schema cannot be resolved the witness is undecided, even for values that
+/// never reach it: validators may reject such a schema as a whole.
 #[must_use]
 pub fn synthesize_widening_witness(
     before_root: Option<&JsonValue>,
     after_root: Option<&JsonValue>,
     finding_path: &str,
 ) -> Option<WideningWitness> {
-    let relative = finding_path
-        .strip_prefix("inputSchema")
-        .or_else(|| finding_path.strip_prefix("outputSchema"))?;
-
-    if relative.ends_with(".pattern") || relative.ends_with(".format") {
-        return Some(WideningWitness {
-            status: WitnessStatus::Undecided,
-            example_json: None,
-            explanation: String::from(
-                "regex/format language containment is not decided statically",
-            ),
-        });
-    }
-
-    let empty = JsonValue::Object(BTreeMap::new());
-    let before_schema = before_root.unwrap_or(&empty);
-    let after_schema = after_root.unwrap_or(&empty);
-
-    if relative.is_empty() {
-        // Whole schema removed or root replaced: try common primitive / empty object witnesses.
-        let candidates = [
-            JsonValue::Object(BTreeMap::new()),
-            JsonValue::String(String::from("any")),
-            JsonValue::Number(JsonNumber::Int(0)),
-            JsonValue::Bool(true),
-            JsonValue::Null,
-        ];
-        for cand in candidates {
-            if let Some(w) = verify_candidate(
-                before_schema,
-                after_schema,
-                &cand,
-                "schema constraint removed; arbitrary input now accepted",
-            ) {
-                return Some(w);
-            }
-        }
-        return Some(undecided(
-            "could not verify a concrete counterexample statically",
-        ));
-    }
-
-    let rel_trimmed = relative.strip_prefix('.').unwrap_or(relative);
-    let segments: Vec<&str> = rel_trimmed.split('.').collect();
-    if segments.is_empty() {
+    let segments = split_path(finding_path)?;
+    let (root_segment, rest) = segments.split_first()?;
+    if root_segment != "inputSchema" && root_segment != "outputSchema" {
         return None;
     }
 
-    // Parse path of the form `properties.<k1>.properties.<k2>...<keyword>`
-    let (prop_chain, keyword) = split_property_chain(&segments);
+    let empty = JsonValue::Object(BTreeMap::new());
+    let (before_schema, after_schema) = match (
+        resolve_local_refs(before_root.unwrap_or(&empty)),
+        resolve_local_refs(after_root.unwrap_or(&empty)),
+    ) {
+        (Ok(before), Ok(after)) => (before, after),
+        (Err(reason), _) | (_, Err(reason)) => {
+            return Some(undecided(&format!("references not resolved: {reason}")));
+        }
+    };
 
-    let before_node = navigate_schema(before_schema, &prop_chain);
-    let after_node = navigate_schema(after_schema, &prop_chain);
+    let target = parse_target(rest);
+    if matches!(target.keyword.as_str(), "pattern" | "format") && !target.is_property {
+        return Some(undecided(
+            "regex/format language containment is not decided statically",
+        ));
+    }
 
-    let local_candidates = generate_local_candidates(before_node, after_node, keyword);
-    for (local_val, explanation) in local_candidates {
-        if let Some(root_val) = embed_in_root(after_schema, &prop_chain, local_val)
-            && let Some(w) = verify_candidate(before_schema, after_schema, &root_val, &explanation)
+    let candidates = if rest.is_empty() {
+        // Whole schema removed or root replaced: try one value of each JSON type.
+        sample_values()
+            .into_iter()
+            .map(|value| {
+                (
+                    value,
+                    String::from("schema constraint removed; arbitrary input now accepted"),
+                )
+            })
+            .collect()
+    } else {
+        generate_local_candidates(
+            navigate_schema(&before_schema, &target.steps),
+            navigate_schema(&after_schema, &target.steps),
+            &target,
+        )
+    };
+    for (local_val, explanation) in candidates {
+        if let Some(root_val) = embed_in_root(&after_schema, &target.steps, local_val)
+            && let Some(w) =
+                verify_candidate(&before_schema, &after_schema, &root_val, &explanation)
         {
             return Some(w);
         }
@@ -132,14 +129,27 @@ fn undecided(msg: &str) -> WideningWitness {
     }
 }
 
+fn sample_values() -> [JsonValue; 6] {
+    [
+        JsonValue::Object(BTreeMap::new()),
+        JsonValue::String(String::from("any")),
+        JsonValue::Number(JsonNumber::Int(0)),
+        JsonValue::Bool(true),
+        JsonValue::Null,
+        JsonValue::Array(Vec::new()),
+    ]
+}
+
+/// Accepts a candidate only if both verdicts are definite. The schemas must
+/// already have their references inlined.
 fn verify_candidate(
     before_schema: &JsonValue,
     after_schema: &JsonValue,
     candidate: &JsonValue,
     explanation: &str,
 ) -> Option<WideningWitness> {
-    let before_ok = validate_value(candidate, before_schema, 0)?;
-    let after_ok = validate_value(candidate, after_schema, 0)?;
+    let before_ok = validate_inlined(candidate, before_schema)?;
+    let after_ok = validate_inlined(candidate, after_schema)?;
     if !before_ok && after_ok {
         Some(WideningWitness {
             status: WitnessStatus::Verified,
@@ -151,64 +161,91 @@ fn verify_candidate(
     }
 }
 
-fn split_property_chain<'a>(segments: &[&'a str]) -> (Vec<&'a str>, &'a str) {
-    let mut chain = Vec::new();
-    let mut idx = 0;
-    while idx + 1 < segments.len() {
-        if segments.get(idx) == Some(&"properties")
-            && let Some(&prop) = segments.get(idx + 1)
-        {
-            // If `properties.<name>` is the entire tail (new property added),
-            // stop with keyword = prop and keep `properties` marker via parent.
-            if idx + 2 == segments.len() {
-                return (chain, "properties_add");
-            }
-            chain.push(prop);
-            idx += 2;
-            continue;
-        }
-        break;
-    }
-    let keyword = segments.last().copied().unwrap_or("");
-    (chain, keyword)
+/// One step from a schema to a subschema that applies to part of the instance.
+enum Step {
+    Property(String),
+    Items,
+    AdditionalProperties,
 }
 
-fn navigate_schema<'a>(root: &'a JsonValue, prop_chain: &[&str]) -> Option<&'a JsonValue> {
+struct Target {
+    steps: Vec<Step>,
+    /// Changed keyword, or the property name when `is_property` is set.
+    keyword: String,
+    /// The finding names a whole property rather than a keyword.
+    is_property: bool,
+}
+
+/// Splits `properties.<k1>.items.properties.<k2>.<keyword>` into steps and the
+/// changed keyword.
+fn parse_target(segments: &[String]) -> Target {
+    let mut steps = Vec::new();
+    let mut rest = segments;
+    loop {
+        match rest {
+            [marker, name] if marker == "properties" => {
+                return Target {
+                    steps,
+                    keyword: name.clone(),
+                    is_property: true,
+                };
+            }
+            [marker, name, tail @ ..] if marker == "properties" => {
+                steps.push(Step::Property(name.clone()));
+                rest = tail;
+            }
+            [marker, tail @ ..] if marker == "items" && !tail.is_empty() => {
+                steps.push(Step::Items);
+                rest = tail;
+            }
+            [marker, tail @ ..] if marker == "additionalProperties" && !tail.is_empty() => {
+                steps.push(Step::AdditionalProperties);
+                rest = tail;
+            }
+            _ => {
+                return Target {
+                    steps,
+                    keyword: rest.last().cloned().unwrap_or_default(),
+                    is_property: false,
+                };
+            }
+        }
+    }
+}
+
+fn navigate_schema<'a>(root: &'a JsonValue, steps: &[Step]) -> Option<&'a JsonValue> {
     let mut cur = root;
-    for &prop in prop_chain {
-        cur = cur.as_object()?.get("properties")?.as_object()?.get(prop)?;
+    for step in steps {
+        cur = match step {
+            Step::Property(name) => cur.get("properties")?.get(name)?,
+            Step::Items => cur.get("items")?,
+            Step::AdditionalProperties => cur.get("additionalProperties")?,
+        };
     }
     Some(cur)
 }
 
-fn embed_in_root(
-    after_root: &JsonValue,
-    prop_chain: &[&str],
-    leaf_val: JsonValue,
-) -> Option<JsonValue> {
-    if prop_chain.is_empty() {
+fn embed_in_root(after: &JsonValue, steps: &[Step], leaf_val: JsonValue) -> Option<JsonValue> {
+    let Some((first, rest)) = steps.split_first() else {
         return Some(leaf_val);
+    };
+    let child = navigate_schema(after, std::slice::from_ref(first))?;
+    let nested = embed_in_root(child, rest, leaf_val)?;
+    let mut base = synthesize_valid_value(after, 0)?;
+    match (first, &mut base) {
+        (Step::Property(name), JsonValue::Object(map)) => {
+            map.insert(name.clone(), nested);
+        }
+        (Step::AdditionalProperties, JsonValue::Object(map)) => {
+            map.insert(String::from(UNDECLARED_KEY), nested);
+        }
+        (Step::Items, JsonValue::Array(items)) => match items.first_mut() {
+            Some(slot) => *slot = nested,
+            None => items.push(nested),
+        },
+        _ => return None,
     }
-    let Some(&first) = prop_chain.first() else {
-        return Some(leaf_val);
-    };
-    let rest = prop_chain.get(1..).unwrap_or(&[]);
-    let mut obj_val = synthesize_valid_value(after_root, 0)?;
-    let JsonValue::Object(ref mut map) = obj_val else {
-        return None;
-    };
-    let child_schema = after_root
-        .as_object()
-        .and_then(|o| o.get("properties"))
-        .and_then(JsonValue::as_object)
-        .and_then(|p| p.get(first));
-    let nested = if rest.is_empty() {
-        leaf_val
-    } else {
-        embed_in_root(child_schema?, rest, leaf_val)?
-    };
-    map.insert(first.to_owned(), nested);
-    Some(obj_val)
+    Some(base)
 }
 
 #[allow(
@@ -218,11 +255,15 @@ fn embed_in_root(
 fn generate_local_candidates(
     before: Option<&JsonValue>,
     after: Option<&JsonValue>,
-    keyword: &str,
+    target: &Target,
 ) -> Vec<(JsonValue, String)> {
     let mut out = Vec::new();
     let old_obj = before.and_then(JsonValue::as_object);
     let new_obj = after.and_then(JsonValue::as_object);
+    if target.is_property {
+        return property_candidates(after, &target.keyword);
+    }
+    let keyword = target.keyword.as_str();
 
     match keyword {
         "maxLength" => {
@@ -335,7 +376,7 @@ fn generate_local_candidates(
             if let Some(mut base) = after.and_then(|s| synthesize_valid_value(s, 0))
                 && let JsonValue::Object(ref mut map) = base
             {
-                let extra_key = String::from("__scopedrift_undeclared");
+                let extra_key = String::from(UNDECLARED_KEY);
                 let extra_val = new_obj
                     .and_then(|o| o.get("additionalProperties"))
                     .and_then(|v| match v {
@@ -365,25 +406,40 @@ fn generate_local_candidates(
                 }
             }
         }
-        "properties_add" => {
-            let old_props = old_obj
-                .and_then(|o| o.get("properties"))
-                .and_then(JsonValue::as_object);
-            let new_props = new_obj
-                .and_then(|o| o.get("properties"))
-                .and_then(JsonValue::as_object);
-            if let Some(np) = new_props {
-                for (k, prop_schema) in np {
-                    let is_new = old_props.is_none_or(|op| !op.contains_key(k));
-                    if is_new
-                        && let Some(mut base) = after.and_then(|s| synthesize_valid_value(s, 0))
-                        && let JsonValue::Object(ref mut map) = base
-                        && let Some(val) = synthesize_valid_value(prop_schema, 1)
-                    {
-                        map.insert(k.clone(), val);
-                        out.push((base, format!("newly added property `{k}` is now accepted")));
-                    }
+        "maxProperties" => {
+            if let Some(old_max) = old_obj
+                .and_then(|o| o.get("maxProperties"))
+                .and_then(as_usize)
+                && old_max < MAX_WITNESS_COLLECTION_LEN
+                && let Some(JsonValue::Object(mut map)) =
+                    after.and_then(|s| synthesize_valid_value(s, 0))
+            {
+                let mut idx = 0usize;
+                while map.len() <= old_max {
+                    map.entry(format!("p{idx}"))
+                        .or_insert(JsonValue::Bool(true));
+                    idx += 1;
                 }
+                out.push((
+                    JsonValue::Object(map),
+                    format!("newly legal object with more than {old_max} properties"),
+                ));
+            }
+        }
+        "multipleOf" => {
+            for n in [1, 2, 3, 5, 7] {
+                out.push((
+                    JsonValue::Number(JsonNumber::Int(n)),
+                    format!("newly legal value {n} is not a multiple of the previous divisor"),
+                ));
+            }
+        }
+        "items" => {
+            for value in sample_values() {
+                out.push((
+                    JsonValue::Array(vec![value]),
+                    String::from("array element of a previously rejected type is now accepted"),
+                ));
             }
         }
         "enum" => {
@@ -469,6 +525,35 @@ fn generate_local_candidates(
     out
 }
 
+/// Candidates for a property that was added, or whose constraints were dropped
+/// while its key stayed legal.
+fn property_candidates(after: Option<&JsonValue>, name: &str) -> Vec<(JsonValue, String)> {
+    let Some(JsonValue::Object(base)) = after.and_then(|s| synthesize_valid_value(s, 0)) else {
+        return Vec::new();
+    };
+    let declared = after
+        .and_then(|s| s.get("properties"))
+        .and_then(|p| p.get(name));
+    let (values, reason) = match declared {
+        Some(schema) => (
+            synthesize_valid_value(schema, 1).into_iter().collect(),
+            format!("newly added property `{name}` is now accepted"),
+        ),
+        None => (
+            sample_values().to_vec(),
+            format!("property `{name}` is no longer constrained"),
+        ),
+    };
+    values
+        .into_iter()
+        .map(|value| {
+            let mut map = base.clone();
+            map.insert(name.to_owned(), value);
+            (JsonValue::Object(map), reason.clone())
+        })
+        .collect()
+}
+
 fn extract_required_set(obj: Option<&BTreeMap<String, JsonValue>>) -> BTreeSet<String> {
     obj.and_then(|o| o.get("required"))
         .and_then(JsonValue::as_array)
@@ -512,6 +597,9 @@ fn synthesize_valid_value(schema: &JsonValue, depth: usize) -> Option<JsonValue>
     if depth > MAX_SCHEMA_DEPTH {
         return None;
     }
+    if schema == &JsonValue::Bool(true) {
+        return Some(JsonValue::Bool(true));
+    }
     let obj = schema.as_object()?;
     if let Some(c) = obj.get("const") {
         return Some(c.clone());
@@ -521,10 +609,11 @@ fn synthesize_valid_value(schema: &JsonValue, depth: usize) -> Option<JsonValue>
     {
         return Some(first.clone());
     }
-    if let Some(JsonValue::Array(branches)) = obj.get("anyOf").or_else(|| obj.get("oneOf")) {
-        for b in branches {
-            if let Some(v) = synthesize_valid_value(b, depth + 1)
-                && validate_value(&v, schema, depth) == Some(true)
+    for key in ["anyOf", "oneOf", "allOf"] {
+        let branches = obj.get(key).and_then(JsonValue::as_array).unwrap_or(&[]);
+        for branch in branches {
+            if let Some(v) = synthesize_valid_value(branch, depth + 1)
+                && validate_inlined(&v, schema) == Some(true)
             {
                 return Some(v);
             }
@@ -579,16 +668,7 @@ fn synthesize_valid_value(schema: &JsonValue, depth: usize) -> Option<JsonValue>
             Some(JsonValue::String("a".repeat(len)))
         }
         Some("integer" | "number") => {
-            let min = obj
-                .get("minimum")
-                .and_then(as_i128)
-                .or_else(|| {
-                    obj.get("exclusiveMinimum")
-                        .and_then(as_i128)
-                        .map(|n| n.saturating_add(1))
-                })
-                .unwrap_or(0);
-            Some(JsonValue::Number(JsonNumber::Int(min)))
+            Some(JsonValue::Number(JsonNumber::Int(integer_in_bounds(obj))))
         }
         Some("boolean") => Some(JsonValue::Bool(true)),
         Some("array") => {
@@ -602,282 +682,313 @@ fn synthesize_valid_value(schema: &JsonValue, depth: usize) -> Option<JsonValue>
     }
 }
 
-/// Fail-closed JSON Schema validator over the supported elementary subset.
+/// Picks an integer inside the declared integer bounds, closest to zero from
+/// below when only an upper bound exists.
+fn integer_in_bounds(obj: &SchemaObject) -> i128 {
+    let exclusive = |key: &str| obj.get(key) == Some(&JsonValue::Bool(true));
+    let lower = match (
+        obj.get("minimum").and_then(as_i128),
+        obj.get("exclusiveMinimum").and_then(as_i128),
+    ) {
+        (Some(min), _) if exclusive("exclusiveMinimum") => Some(min.saturating_add(1)),
+        (Some(min), _) => Some(min),
+        (None, excl) => excl.map(|n| n.saturating_add(1)),
+    };
+    let upper = match (
+        obj.get("maximum").and_then(as_i128),
+        obj.get("exclusiveMaximum").and_then(as_i128),
+    ) {
+        (Some(max), _) if exclusive("exclusiveMaximum") => Some(max.saturating_sub(1)),
+        (Some(max), _) => Some(max),
+        (None, excl) => excl.map(|n| n.saturating_sub(1)),
+    };
+    lower.unwrap_or_else(|| upper.map_or(0, |max| max.min(0)))
+}
+
+/// Fail-closed JSON Schema validator over an explicit allow-list of keywords.
 ///
 /// Returns `Some(true)` if `value` is definitely accepted, `Some(false)` if
-/// definitely rejected, or `None` if the schema uses keywords whose semantics
-/// are not decided statically (e.g. `pattern`, `format`, `$ref`, `not`).
+/// definitely rejected, or `None` when any schema object that applies to
+/// `value` carries a keyword this module does not implement, a modeled keyword
+/// with a malformed value, or a reference that cannot be resolved locally.
+///
+/// `depth` is the nesting already consumed against the recursion limit; pass
+/// `0` for a root schema.
 #[must_use]
-#[allow(
-    clippy::too_many_lines,
-    reason = "fail-closed JSON Schema subset validator checks keywords in specification order"
-)]
 pub fn validate_value(value: &JsonValue, schema: &JsonValue, depth: usize) -> Option<bool> {
-    if depth > MAX_SCHEMA_DEPTH {
-        return None;
+    let inlined = resolve_local_refs(schema).ok()?;
+    Validator {
+        dialect: Dialect::of(schema),
     }
-    let obj = schema.as_object()?;
+    .check(value, &inlined, depth, true)
+}
 
-    // Fail closed on unmodeled validation keywords.
-    for key in obj.keys() {
-        if matches!(
-            key.as_str(),
-            "pattern"
-                | "format"
-                | "patternProperties"
-                | "$ref"
-                | "$dynamicRef"
-                | "not"
-                | "if"
-                | "then"
-                | "else"
-                | "dependentRequired"
-                | "dependentSchemas"
-                | "unevaluatedProperties"
-                | "unevaluatedItems"
-                | "contains"
-                | "propertyNames"
-        ) {
+/// Validates against a schema whose references were already inlined; a
+/// remaining `$ref` is an unmodeled keyword and leaves its node undecided.
+fn validate_inlined(value: &JsonValue, schema: &JsonValue) -> Option<bool> {
+    Validator {
+        dialect: Dialect::of(schema),
+    }
+    .check(value, schema, 0, true)
+}
+
+type SchemaObject = BTreeMap<String, JsonValue>;
+
+struct Validator {
+    dialect: Dialect,
+}
+
+impl Validator {
+    /// The allow-list. Returns `true` only if this module implements `key`
+    /// exactly and `val` is well-formed for it.
+    fn models(&self, key: &str, val: &JsonValue, is_root: bool) -> bool {
+        let is_schema = |v: &JsonValue| matches!(v, JsonValue::Object(_) | JsonValue::Bool(_));
+        match key {
+            // Annotations and containers: no effect on validity once
+            // references are inlined.
+            "title" | "description" | "default" | "examples" | "deprecated" | "readOnly"
+            | "writeOnly" | "$comment" | "x-mcp-header" | "$defs" | "definitions" | "$id" => true,
+            "$schema" => is_root && self.dialect != Dialect::Unknown,
+            "type" => match val {
+                JsonValue::String(name) => is_type_name(name),
+                JsonValue::Array(names) => {
+                    !names.is_empty() && names.iter().all(|n| n.as_str().is_some_and(is_type_name))
+                }
+                _ => false,
+            },
+            "enum" => val.as_array().is_some(),
+            // Draft 4 has no `const`.
+            "const" => self.dialect != Dialect::Draft4,
+            "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties"
+            | "maxProperties" => as_usize(val).is_some(),
+            "minimum" | "maximum" => val.as_number().is_some(),
+            "exclusiveMinimum" | "exclusiveMaximum" => match val {
+                // The boolean form is Draft 4 / OpenAPI 3.0; the numeric form is
+                // Draft 6 and later.
+                JsonValue::Bool(_) => {
+                    matches!(self.dialect, Dialect::Draft4 | Dialect::Unspecified)
+                }
+                JsonValue::Number(_) => self.dialect != Dialect::Draft4,
+                _ => false,
+            },
+            "multipleOf" => {
+                matches!(val, JsonValue::Number(n) if n.cmp_numeric(JsonNumber::Int(0)).is_gt())
+            }
+            "uniqueItems" => val.as_bool().is_some(),
+            "required" => val
+                .as_array()
+                .is_some_and(|names| names.iter().all(|n| n.as_str().is_some())),
+            "properties" => val.as_object().is_some(),
+            "items" | "additionalProperties" => is_schema(val),
+            "allOf" | "anyOf" | "oneOf" => val
+                .as_array()
+                .is_some_and(|subs| !subs.is_empty() && subs.iter().all(is_schema)),
+            _ => false,
+        }
+    }
+
+    fn check(
+        &self,
+        value: &JsonValue,
+        schema: &JsonValue,
+        depth: usize,
+        is_root: bool,
+    ) -> Option<bool> {
+        if depth > MAX_SCHEMA_DEPTH {
             return None;
         }
-    }
-
-    if let Some(type_val) = obj.get("type")
-        && !matches_type(value, type_val)?
-    {
-        return Some(false);
-    }
-
-    if let Some(const_val) = obj.get("const")
-        && value.to_canonical_json() != const_val.to_canonical_json()
-    {
-        return Some(false);
-    }
-
-    if let Some(JsonValue::Array(enum_vals)) = obj.get("enum") {
-        let cand = value.to_canonical_json();
-        if !enum_vals.iter().any(|e| e.to_canonical_json() == cand) {
-            return Some(false);
+        if let JsonValue::Bool(verdict) = schema {
+            return Some(*verdict);
         }
-    }
+        let obj = schema.as_object()?;
+        if !obj.iter().all(|(key, val)| self.models(key, val, is_root)) {
+            return None;
+        }
 
-    if let JsonValue::String(s) = value {
-        let len = s.chars().count();
-        if let Some(min) = obj.get("minLength").and_then(as_usize)
-            && len < min
+        if let Some(type_val) = obj.get("type")
+            && !matches_type(value, type_val)?
         {
             return Some(false);
         }
-        if let Some(max) = obj.get("maxLength").and_then(as_usize)
-            && len > max
+        if let Some(const_val) = obj.get("const")
+            && value != const_val
         {
             return Some(false);
         }
-    }
-
-    if let JsonValue::Number(num) = value
-        && !validate_numeric_bounds(num, obj)?
-    {
-        return Some(false);
-    }
-
-    if let JsonValue::Array(arr) = value {
-        if let Some(min) = obj.get("minItems").and_then(as_usize)
-            && arr.len() < min
+        if let Some(allowed) = obj.get("enum").and_then(JsonValue::as_array)
+            && !allowed.contains(value)
         {
             return Some(false);
         }
-        if let Some(max) = obj.get("maxItems").and_then(as_usize)
-            && arr.len() > max
-        {
+
+        let shape_ok = match value {
+            JsonValue::String(s) => within(s.chars().count(), obj, "minLength", "maxLength"),
+            JsonValue::Number(num) => validate_numeric_bounds(*num, obj)?,
+            JsonValue::Array(items) => self.check_array(items, obj, depth)?,
+            JsonValue::Object(map) => self.check_object(map, obj, depth)?,
+            JsonValue::Null | JsonValue::Bool(_) => true,
+        };
+        if !shape_ok {
+            return Some(false);
+        }
+        self.check_combinators(value, obj, depth)
+    }
+
+    fn check_array(&self, items: &[JsonValue], obj: &SchemaObject, depth: usize) -> Option<bool> {
+        if !within(items.len(), obj, "minItems", "maxItems") {
             return Some(false);
         }
         if obj.get("uniqueItems") == Some(&JsonValue::Bool(true)) {
             let mut seen = BTreeSet::new();
-            for item in arr {
-                if !seen.insert(item.to_canonical_json()) {
-                    return Some(false);
-                }
-            }
-        }
-        if let Some(item_schema) = obj.get("items") {
-            if item_schema.as_object().is_some() {
-                for item in arr {
-                    if !validate_value(item, item_schema, depth + 1)? {
-                        return Some(false);
-                    }
-                }
-            } else {
-                return None;
-            }
-        }
-    }
-
-    if let JsonValue::Object(map) = value {
-        if let Some(min) = obj.get("minProperties").and_then(as_usize)
-            && map.len() < min
-        {
-            return Some(false);
-        }
-        if let Some(max) = obj.get("maxProperties").and_then(as_usize)
-            && map.len() > max
-        {
-            return Some(false);
-        }
-        if let Some(JsonValue::Array(req)) = obj.get("required") {
-            for r in req {
-                let key = r.as_str()?;
-                if !map.contains_key(key) {
-                    return Some(false);
-                }
-            }
-        }
-        let props = obj.get("properties").and_then(JsonValue::as_object);
-        let addl = obj.get("additionalProperties");
-        for (k, v) in map {
-            if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
-                if !validate_value(v, prop_schema, depth + 1)? {
-                    return Some(false);
-                }
-            } else if let Some(addl_val) = addl {
-                match addl_val {
-                    JsonValue::Bool(false) => return Some(false),
-                    JsonValue::Bool(true) => {}
-                    JsonValue::Object(_) => {
-                        if !validate_value(v, addl_val, depth + 1)? {
-                            return Some(false);
-                        }
-                    }
-                    _ => return None,
-                }
-            }
-        }
-    }
-
-    if let Some(JsonValue::Array(all_of)) = obj.get("allOf") {
-        for sub in all_of {
-            if !validate_value(value, sub, depth + 1)? {
+            if !items.iter().all(|i| seen.insert(i.to_canonical_json())) {
                 return Some(false);
             }
         }
-    }
-    if let Some(JsonValue::Array(any_of)) = obj.get("anyOf") {
-        let mut matched = false;
-        let mut had_unknown = false;
-        for sub in any_of {
-            match validate_value(value, sub, depth + 1) {
-                Some(true) => {
-                    matched = true;
-                    break;
-                }
-                Some(false) => {}
-                None => had_unknown = true,
-            }
-        }
-        if !matched {
-            return if had_unknown { None } else { Some(false) };
-        }
-    }
-    if let Some(JsonValue::Array(one_of)) = obj.get("oneOf") {
-        let mut count = 0usize;
-        for sub in one_of {
-            if validate_value(value, sub, depth + 1)? {
-                count += 1;
-            }
-        }
-        if count != 1 {
-            return Some(false);
-        }
-    }
-
-    Some(true)
-}
-
-fn matches_type(value: &JsonValue, type_val: &JsonValue) -> Option<bool> {
-    let matches_one = |t: &str| match t {
-        "null" => matches!(value, JsonValue::Null),
-        "boolean" => matches!(value, JsonValue::Bool(_)),
-        "string" => matches!(value, JsonValue::String(_)),
-        "array" => matches!(value, JsonValue::Array(_)),
-        "object" => matches!(value, JsonValue::Object(_)),
-        "integer" => matches!(value, JsonValue::Number(JsonNumber::Int(_))),
-        "number" => matches!(value, JsonValue::Number(_)),
-        _ => false,
-    };
-    match type_val {
-        JsonValue::String(t) => Some(matches_one(t)),
-        JsonValue::Array(arr) => {
-            for item in arr {
-                let s = item.as_str()?;
-                if matches_one(s) {
-                    return Some(true);
-                }
-            }
-            Some(false)
-        }
-        _ => None,
-    }
-}
-
-fn validate_numeric_bounds(num: &JsonNumber, obj: &BTreeMap<String, JsonValue>) -> Option<bool> {
-    let val = number_to_f64(num)?;
-    if let Some(min_v) = obj.get("minimum") {
-        let min = json_number_f64(min_v)?;
-        let excl = obj.get("exclusiveMinimum") == Some(&JsonValue::Bool(true));
-        if (excl && val <= min) || (!excl && val < min) {
-            return Some(false);
-        }
-    }
-    if let Some(max_v) = obj.get("maximum") {
-        let max = json_number_f64(max_v)?;
-        let excl = obj.get("exclusiveMaximum") == Some(&JsonValue::Bool(true));
-        if (excl && val >= max) || (!excl && val > max) {
-            return Some(false);
-        }
-    }
-    if let Some(excl_min) = obj.get("exclusiveMinimum")
-        && let JsonValue::Number(n) = excl_min
-    {
-        let bound = number_to_f64(n)?;
-        if val <= bound {
-            return Some(false);
-        }
-    }
-    if let Some(excl_max) = obj.get("exclusiveMaximum")
-        && let JsonValue::Number(n) = excl_max
-    {
-        let bound = number_to_f64(n)?;
-        if val >= bound {
-            return Some(false);
-        }
-    }
-    if let Some(mult) = obj.get("multipleOf") {
-        match (num, mult) {
-            (JsonNumber::Int(v), JsonValue::Number(JsonNumber::Int(m))) if *m > 0 => {
-                if v % m != 0 {
+        if let Some(item_schema) = obj.get("items") {
+            for item in items {
+                if !self.check(item, item_schema, depth + 1, false)? {
                     return Some(false);
                 }
             }
-            _ => return None,
         }
+        Some(true)
     }
-    Some(true)
+
+    fn check_object(
+        &self,
+        map: &BTreeMap<String, JsonValue>,
+        obj: &SchemaObject,
+        depth: usize,
+    ) -> Option<bool> {
+        if !within(map.len(), obj, "minProperties", "maxProperties") {
+            return Some(false);
+        }
+        if extract_required_set(Some(obj))
+            .iter()
+            .any(|key| !map.contains_key(key))
+        {
+            return Some(false);
+        }
+        let props = obj.get("properties");
+        for (key, val) in map {
+            let applicable = props
+                .and_then(|p| p.get(key))
+                .or_else(|| obj.get("additionalProperties"));
+            if let Some(sub) = applicable
+                && !self.check(val, sub, depth + 1, false)?
+            {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    fn check_combinators(
+        &self,
+        value: &JsonValue,
+        obj: &SchemaObject,
+        depth: usize,
+    ) -> Option<bool> {
+        let branches = |key: &str| obj.get(key).and_then(JsonValue::as_array);
+        for sub in branches("allOf").unwrap_or(&[]) {
+            if !self.check(value, sub, depth + 1, false)? {
+                return Some(false);
+            }
+        }
+        if let Some(any_of) = branches("anyOf") {
+            let verdicts: Vec<Option<bool>> = any_of
+                .iter()
+                .map(|sub| self.check(value, sub, depth + 1, false))
+                .collect();
+            if !verdicts.contains(&Some(true)) {
+                return if verdicts.contains(&None) {
+                    None
+                } else {
+                    Some(false)
+                };
+            }
+        }
+        if let Some(one_of) = branches("oneOf") {
+            let mut count = 0usize;
+            for sub in one_of {
+                if self.check(value, sub, depth + 1, false)? {
+                    count += 1;
+                }
+            }
+            if count != 1 {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
 }
 
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "bounds validation only compares finite JSON numbers for witness self-check"
-)]
-fn number_to_f64(n: &JsonNumber) -> Option<f64> {
-    match n {
-        JsonNumber::Int(i) => Some(*i as f64),
-        JsonNumber::Float(f) => f.is_finite().then_some(*f),
+fn is_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "null" | "boolean" | "string" | "array" | "object" | "integer" | "number"
+    )
+}
+
+/// Checks a length against inclusive bounds already known to be well-formed.
+fn within(len: usize, obj: &SchemaObject, min_key: &str, max_key: &str) -> bool {
+    obj.get(min_key)
+        .and_then(as_usize)
+        .is_none_or(|min| len >= min)
+        && obj
+            .get(max_key)
+            .and_then(as_usize)
+            .is_none_or(|max| len <= max)
+}
+
+fn matches_type(value: &JsonValue, type_val: &JsonValue) -> Option<bool> {
+    let names: Vec<&str> = match type_val {
+        JsonValue::String(name) => vec![name.as_str()],
+        JsonValue::Array(names) => names.iter().filter_map(JsonValue::as_str).collect(),
+        _ => return None,
+    };
+    let actual = match value {
+        JsonValue::Null => "null",
+        JsonValue::Bool(_) => "boolean",
+        JsonValue::String(_) => "string",
+        JsonValue::Array(_) => "array",
+        JsonValue::Object(_) => "object",
+        JsonValue::Number(_) => "number",
+    };
+    if names.contains(&actual) {
+        return Some(true);
+    }
+    match value {
+        JsonValue::Number(number) if names.contains(&"integer") => match number {
+            JsonNumber::Int(_) => Some(true),
+            // Beyond 2^53 a float may stand for a whole number.
+            JsonNumber::Float(f) if f.fract() == 0.0 => None,
+            JsonNumber::Float(_) => Some(false),
+        },
+        _ => Some(false),
     }
 }
 
-fn json_number_f64(v: &JsonValue) -> Option<f64> {
-    match v {
-        JsonValue::Number(n) => number_to_f64(n),
+fn validate_numeric_bounds(num: JsonNumber, obj: &SchemaObject) -> Option<bool> {
+    let compare = |key: &str| {
+        obj.get(key)
+            .and_then(JsonValue::as_number)
+            .map(|bound| num.cmp_numeric(bound))
+    };
+    let exclusive = |key: &str| obj.get(key) == Some(&JsonValue::Bool(true));
+    let below = compare("minimum")
+        .is_some_and(|o| o.is_lt() || (o.is_eq() && exclusive("exclusiveMinimum")))
+        || compare("exclusiveMinimum").is_some_and(std::cmp::Ordering::is_le);
+    let above = compare("maximum")
+        .is_some_and(|o| o.is_gt() || (o.is_eq() && exclusive("exclusiveMaximum")))
+        || compare("exclusiveMaximum").is_some_and(std::cmp::Ordering::is_ge);
+    if below || above {
+        return Some(false);
+    }
+    match (num, obj.get("multipleOf")) {
+        (_, None) => Some(true),
+        (JsonNumber::Int(v), Some(JsonValue::Number(JsonNumber::Int(m)))) => Some(v % m == 0),
+        // Decimal divisibility is not decided in binary floating point.
         _ => None,
     }
 }

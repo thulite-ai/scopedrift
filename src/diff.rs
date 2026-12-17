@@ -1,5 +1,6 @@
 //! Deterministic, order-independent structural diff engine and severity lattice.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -12,6 +13,8 @@ use crate::json::{JsonNumber, JsonValue};
 use crate::model::{
     ApprovalLevel, Catalog, EffectLevel, InputFormat, ManifestPolicy, McpAnnotations, ToolSpec,
 };
+use crate::path::escape_segment;
+use crate::refs::{KeywordShape, keyword_shape, mentions_reference, resolve_local_refs};
 use crate::witness::{WideningWitness, synthesize_widening_witness};
 
 /// Classification of a single detected delta.
@@ -264,6 +267,10 @@ pub struct DiffReport {
     pub findings: Vec<Finding>,
     /// Waivers refused because the tool mutated past the pinned `after_sha256`.
     pub stale_waivers: Vec<StaleWaiver>,
+    /// Changed schemas whose `$ref`s could not be resolved locally, as
+    /// `tool: schema: reason`. They were compared fail-closed without
+    /// following the references.
+    pub unresolved_refs: Vec<String>,
 }
 
 impl DiffReport {
@@ -312,6 +319,7 @@ impl DiffReport {
 #[must_use]
 pub fn diff_catalogs(before: &Catalog, after: &Catalog) -> DiffReport {
     let mut findings = Vec::new();
+    let mut unresolved_refs = Vec::new();
     let mut all_names = BTreeSet::new();
     for name in before.tools.keys() {
         all_names.insert(name.as_str());
@@ -362,6 +370,9 @@ pub fn diff_catalogs(before: &Catalog, after: &Catalog) -> DiffReport {
                     before_sha: &before_sha,
                     after_sha: &after_sha,
                     findings: &mut findings,
+                    unresolved_refs: &mut unresolved_refs,
+                    before_schema: None,
+                    defs_are_inert: false,
                 };
                 diff_tool(before_tool, after_tool, &mut ctx);
                 for finding in findings.get_mut(start_idx..).unwrap_or(&mut []) {
@@ -403,6 +414,7 @@ pub fn diff_catalogs(before: &Catalog, after: &Catalog) -> DiffReport {
         after_tool_count: after.tools.len(),
         findings,
         stale_waivers: Vec::new(),
+        unresolved_refs,
     }
 }
 
@@ -411,9 +423,23 @@ struct ToolDiffCtx<'a> {
     before_sha: &'a str,
     after_sha: &'a str,
     findings: &'a mut Vec<Finding>,
+    unresolved_refs: &'a mut Vec<String>,
+    /// Root of the `before` schema being compared.
+    before_schema: Option<&'a JsonValue>,
+    /// Every reference was inlined, so `$defs` has no effect of its own.
+    defs_are_inert: bool,
 }
 
 impl ToolDiffCtx<'_> {
+    /// Scans a newly introduced subschema for injection cues and headers.
+    fn scan_new_schema(&mut self, schema: &JsonValue, path: &str) {
+        let start = self.findings.len();
+        scan_new_schema_descriptions(self.tool, schema, path, self.after_sha, self.findings);
+        for finding in self.findings.iter_mut().skip(start) {
+            finding.before_sha256 = Some(self.before_sha.to_owned());
+        }
+    }
+
     fn push(
         &mut self,
         kind: FindingKind,
@@ -565,7 +591,7 @@ fn scan_new_tool_descriptions(tool: &ToolSpec, after_sha: &str, findings: &mut V
             findings.push(make_finding(
                 &tool.name,
                 FindingKind::SuspiciousDescription,
-                k.clone(),
+                escape_segment(k),
                 format!(
                     "suspicious prompt-injection cues in new tool metadata `{k}`: {}",
                     reasons.join("; ")
@@ -642,7 +668,7 @@ fn scan_new_schema_descriptions(
     }
     if let Some(props) = obj.get("properties").and_then(JsonValue::as_object) {
         for (prop_name, prop_schema) in props {
-            let next_path = format!("{path}.properties.{prop_name}");
+            let next_path = format!("{path}.properties.{}", escape_segment(prop_name));
             let key_reasons = scan_new_description(prop_name);
             if !key_reasons.is_empty() {
                 findings.push(make_finding(
@@ -662,9 +688,40 @@ fn scan_new_schema_descriptions(
             scan_new_schema_descriptions(tool_name, prop_schema, &next_path, after_sha, findings);
         }
     }
-    if let Some(items) = obj.get("items") {
-        let next_path = format!("{path}.items");
-        scan_new_schema_descriptions(tool_name, items, &next_path, after_sha, findings);
+    scan_nested_schemas(tool_name, obj, path, after_sha, findings);
+}
+
+/// Recurses into every nested schema other than `properties`.
+fn scan_nested_schemas(
+    tool_name: &str,
+    obj: &BTreeMap<String, JsonValue>,
+    path: &str,
+    after_sha: &str,
+    findings: &mut Vec<Finding>,
+) {
+    for (key, value) in obj {
+        if key == "properties" {
+            continue;
+        }
+        let key_path = format!("{path}.{key}");
+        match (keyword_shape(key), value) {
+            (KeywordShape::Schema | KeywordShape::SchemaOrArray, JsonValue::Object(_)) => {
+                scan_new_schema_descriptions(tool_name, value, &key_path, after_sha, findings);
+            }
+            (KeywordShape::SchemaMap | KeywordShape::Dependencies, JsonValue::Object(map)) => {
+                for (name, sub) in map {
+                    let sub_path = format!("{key_path}.{}", escape_segment(name));
+                    scan_new_schema_descriptions(tool_name, sub, &sub_path, after_sha, findings);
+                }
+            }
+            (KeywordShape::SchemaArray | KeywordShape::SchemaOrArray, JsonValue::Array(subs)) => {
+                for (idx, sub) in subs.iter().enumerate() {
+                    let sub_path = format!("{key_path}.{idx}");
+                    scan_new_schema_descriptions(tool_name, sub, &sub_path, after_sha, findings);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -714,12 +771,10 @@ fn diff_tool(before: &ToolSpec, after: &ToolSpec, ctx: &mut ToolDiffCtx<'_>) {
         }
         (None, Some(new_schema)) => {
             let empty_obj = JsonValue::Object(BTreeMap::new());
-            diff_schema(&empty_obj, new_schema, "inputSchema", ctx);
+            diff_root_schema(&empty_obj, new_schema, "inputSchema", ctx);
         }
         (Some(old_schema), Some(new_schema)) => {
-            if old_schema != new_schema {
-                diff_schema(old_schema, new_schema, "inputSchema", ctx);
-            }
+            diff_root_schema(old_schema, new_schema, "inputSchema", ctx);
         }
     }
 
@@ -743,23 +798,10 @@ fn diff_tool(before: &ToolSpec, after: &ToolSpec, ctx: &mut ToolDiffCtx<'_>) {
                 None,
                 Some(new_schema.to_canonical_json()),
             );
-            let mut nested_suspicious = Vec::new();
-            scan_new_schema_descriptions(
-                ctx.tool,
-                new_schema,
-                "outputSchema",
-                ctx.after_sha,
-                &mut nested_suspicious,
-            );
-            for mut f in nested_suspicious {
-                f.before_sha256 = Some(ctx.before_sha.to_owned());
-                ctx.findings.push(f);
-            }
+            ctx.scan_new_schema(new_schema, "outputSchema");
         }
         (Some(old_schema), Some(new_schema)) => {
-            if old_schema != new_schema {
-                diff_schema(old_schema, new_schema, "outputSchema", ctx);
-            }
+            diff_root_schema(old_schema, new_schema, "outputSchema", ctx);
         }
     }
 
@@ -859,9 +901,9 @@ fn diff_extra_metadata(
             continue;
         }
         let path = if prefix.is_empty() {
-            key.to_owned()
+            escape_segment(key).into_owned()
         } else {
-            format!("{prefix}.{key}")
+            format!("{prefix}.{}", escape_segment(key))
         };
         if let Some(after_val) = new_v {
             let reasons = scan_json_value_delta(old_v, after_val);
@@ -1356,6 +1398,152 @@ fn diff_upper_u64_limit(
     }
 }
 
+/// Compares two root schemas with their local references inlined, or verbatim
+/// and fail-closed when either side's references cannot be resolved.
+fn diff_root_schema(before: &JsonValue, after: &JsonValue, path: &str, ctx: &mut ToolDiffCtx<'_>) {
+    if before == after {
+        return;
+    }
+    let start = ctx.findings.len();
+    let (old, new) = match (resolve_local_refs(before), resolve_local_refs(after)) {
+        (Ok(old), Ok(new)) => {
+            ctx.defs_are_inert = true;
+            (old, new)
+        }
+        (Err(reason), _) | (_, Err(reason)) => {
+            ctx.defs_are_inert = false;
+            ctx.unresolved_refs
+                .push(format!("{}: {path}: {reason}", ctx.tool));
+            (Cow::Borrowed(before), Cow::Borrowed(after))
+        }
+    };
+    let mut nested = ToolDiffCtx {
+        tool: ctx.tool,
+        before_sha: ctx.before_sha,
+        after_sha: ctx.after_sha,
+        findings: ctx.findings,
+        unresolved_refs: ctx.unresolved_refs,
+        before_schema: Some(before),
+        defs_are_inert: ctx.defs_are_inert,
+    };
+    diff_schema(&old, &new, path, &mut nested);
+    if ctx.findings.len() == start && (mentions_reference(before) || mentions_reference(after)) {
+        ctx.push(
+            FindingKind::ChangedNeutral,
+            path,
+            "`$ref` layout changed; the resolved schema is equivalent",
+            Some(before.to_canonical_json()),
+            Some(after.to_canonical_json()),
+        );
+    }
+}
+
+/// Compares `$defs`/`definitions` entries once every reference is inlined.
+///
+/// Constraint changes were already reported where each `$ref` is used, so a
+/// definition itself only reports text (which an agent may still read) and a
+/// neutral note that it changed.
+fn diff_definitions(
+    before: Option<&JsonValue>,
+    after: Option<&JsonValue>,
+    path: &str,
+    ctx: &mut ToolDiffCtx<'_>,
+) {
+    let empty = BTreeMap::new();
+    let old_defs = before.and_then(JsonValue::as_object).unwrap_or(&empty);
+    let new_defs = after.and_then(JsonValue::as_object).unwrap_or(&empty);
+    let names: BTreeSet<&String> = old_defs.keys().chain(new_defs.keys()).collect();
+    for name in names {
+        let (old, new) = (old_defs.get(name), new_defs.get(name));
+        if old == new {
+            continue;
+        }
+        let def_path = format!("{path}.{}", escape_segment(name));
+        let start = ctx.findings.len();
+        let verb = match (old, new) {
+            (Some(old_def), Some(new_def)) => {
+                diff_schema(old_def, new_def, &def_path, ctx);
+                "changed"
+            }
+            (None, Some(new_def)) => {
+                let reasons = scan_new_description(name);
+                if !reasons.is_empty() {
+                    ctx.push(
+                        FindingKind::SuspiciousDescription,
+                        def_path.clone(),
+                        format!(
+                            "suspicious prompt-injection or invisible-Unicode cues in new definition name `{name}`: {}",
+                            reasons.join("; ")
+                        ),
+                        None,
+                        Some(name.clone()),
+                    );
+                }
+                ctx.scan_new_schema(new_def, &def_path);
+                if introduces_text(ctx.before_schema, new_def) {
+                    ctx.push(
+                        FindingKind::DescriptionDrift,
+                        def_path.clone(),
+                        format!("new definition `{name}` introduces new text"),
+                        None,
+                        Some(new_def.to_canonical_json()),
+                    );
+                }
+                "added"
+            }
+            _ => "removed",
+        };
+        let text_only: Vec<Finding> = ctx
+            .findings
+            .drain(start..)
+            .filter(|f| {
+                matches!(
+                    f.kind,
+                    FindingKind::SuspiciousDescription | FindingKind::DescriptionDrift
+                )
+            })
+            .collect();
+        ctx.findings.extend(text_only);
+        ctx.push(
+            FindingKind::ChangedNeutral,
+            def_path,
+            format!("definition `{name}` {verb}; any effect is reported where `$ref` uses it"),
+            old.map(JsonValue::to_canonical_json),
+            new.map(JsonValue::to_canonical_json),
+        );
+    }
+}
+
+/// Returns `true` if `value` documents itself with text that appears nowhere in
+/// `before`, so moving an inline schema into `$defs` stays neutral.
+fn introduces_text(before: Option<&JsonValue>, value: &JsonValue) -> bool {
+    fn collect<'a>(value: &'a JsonValue, out: &mut BTreeSet<&'a str>) {
+        match value {
+            JsonValue::String(s) => {
+                out.insert(s);
+            }
+            JsonValue::Array(items) => items.iter().for_each(|i| collect(i, out)),
+            JsonValue::Object(map) => {
+                for (key, val) in map {
+                    if key != "$ref" {
+                        collect(val, out);
+                    }
+                }
+            }
+            JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {}
+        }
+    }
+    let mut known = BTreeSet::new();
+    if let Some(before) = before {
+        collect(before, &mut known);
+    }
+    let mut introduced = BTreeSet::new();
+    collect(value, &mut introduced);
+    introduced
+        .iter()
+        .any(|s| s.contains(char::is_whitespace) && !known.contains(s))
+}
+
 fn diff_schema(before: &JsonValue, after: &JsonValue, path: &str, ctx: &mut ToolDiffCtx<'_>) {
     if before == after {
         return;
@@ -1668,7 +1856,11 @@ fn diff_schema_extra_keys(
         if old_v == new_v {
             continue;
         }
-        let field_path = format!("{path}.{key}");
+        let field_path = format!("{path}.{}", escape_segment(key));
+        if ctx.defs_are_inert && matches!(key, "$defs" | "definitions") {
+            diff_definitions(old_v, new_v, &field_path, ctx);
+            continue;
+        }
         if is_benign_metadata_key(key) {
             if let Some(after_val) = new_v {
                 let reasons = scan_json_value_delta(old_v, after_val);
@@ -1901,7 +2093,7 @@ fn diff_schema_properties(
     }
 
     for name in names {
-        let prop_path = format!("{path}.properties.{name}");
+        let prop_path = format!("{path}.properties.{}", escape_segment(name));
         match (
             old_props.and_then(|m| m.get(name)),
             new_props.and_then(|m| m.get(name)),
@@ -1927,18 +2119,7 @@ fn diff_schema_properties(
                     None,
                     Some(added_schema.to_canonical_json()),
                 );
-                let mut nested_suspicious = Vec::new();
-                scan_new_schema_descriptions(
-                    ctx.tool,
-                    added_schema,
-                    &prop_path,
-                    ctx.after_sha,
-                    &mut nested_suspicious,
-                );
-                for mut f in nested_suspicious {
-                    f.before_sha256 = Some(ctx.before_sha.to_owned());
-                    ctx.findings.push(f);
-                }
+                ctx.scan_new_schema(added_schema, &prop_path);
             }
             (Some(removed_schema), None) => {
                 if after_forbids_undeclared {
@@ -2070,6 +2251,7 @@ fn diff_additional_properties(
             );
         }
         (Some(JsonValue::Bool(false)), Some(schema @ JsonValue::Object(_))) => {
+            ctx.scan_new_schema(schema, &field_path);
             ctx.push(
                 FindingKind::SchemaWidened,
                 field_path,
@@ -2088,6 +2270,7 @@ fn diff_additional_properties(
             );
         }
         (None | Some(JsonValue::Bool(true)), Some(schema @ JsonValue::Object(_))) => {
+            ctx.scan_new_schema(schema, &field_path);
             ctx.push(
                 FindingKind::Narrowed,
                 field_path,
@@ -2587,15 +2770,34 @@ fn diff_items(
             Some(old.to_canonical_json()),
             None,
         ),
-        (None, Some(new)) => ctx.push(
-            FindingKind::Narrowed,
-            field_path,
-            "array `items` schema added",
-            None,
-            Some(new.to_canonical_json()),
-        ),
+        (None, Some(new)) => {
+            ctx.scan_new_schema(new, &field_path);
+            ctx.push(
+                FindingKind::Narrowed,
+                field_path,
+                "array `items` schema added",
+                None,
+                Some(new.to_canonical_json()),
+            );
+        }
         (Some(old), Some(new)) => diff_schema(old, new, &field_path, ctx),
         (None, None) => {}
+    }
+}
+
+/// Scans each subschema in `after` that has no identical counterpart in `before`.
+fn scan_added_branches(
+    before: Option<&JsonValue>,
+    after: Option<&JsonValue>,
+    path: &str,
+    ctx: &mut ToolDiffCtx<'_>,
+) {
+    let old = before.and_then(JsonValue::as_array).unwrap_or(&[]);
+    let new = after.and_then(JsonValue::as_array).unwrap_or(&[]);
+    for (idx, branch) in new.iter().enumerate() {
+        if !old.contains(branch) {
+            ctx.scan_new_schema(branch, &format!("{path}.{idx}"));
+        }
     }
 }
 
@@ -2607,6 +2809,7 @@ fn diff_union_combinator(
     ctx: &mut ToolDiffCtx<'_>,
 ) {
     let field_path = format!("{path}.{keyword}");
+    scan_added_branches(before, after, &field_path, ctx);
     match (
         before.and_then(JsonValue::as_array),
         after.and_then(JsonValue::as_array),
@@ -2658,6 +2861,7 @@ fn diff_all_of(
     ctx: &mut ToolDiffCtx<'_>,
 ) {
     let field_path = format!("{path}.allOf");
+    scan_added_branches(before, after, &field_path, ctx);
     match (
         before.and_then(JsonValue::as_array),
         after.and_then(JsonValue::as_array),

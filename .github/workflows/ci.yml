@@ -25,6 +25,16 @@ jobs:
       - run: sh scripts/check-zero-deps.sh
       - run: sh scripts/leak-scan.sh
 
+  wasm-lab:
+    name: Browser lab (wasm32-wasip1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup target add wasm32-wasip1
+      - run: cargo clippy --manifest-path examples/wasm-lab/Cargo.toml --target wasm32-wasip1 --target-dir target/wasm-lab --locked -- -D warnings
+      - run: sh examples/wasm-lab/build.sh
+      - run: node examples/wasm-lab/verify.mjs
+
   macos:
     name: macOS arm64
     runs-on: macos-latest

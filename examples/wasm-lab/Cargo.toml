@@ -1,0 +1,28 @@
+# Browser lab for scopedrift. A package of its own (own workspace, own lock
+# file), so it never ships in the published crate.
+[workspace]
+
+[package]
+name = "scopedrift-wasm-lab"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+scopedrift = { path = "../.." }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

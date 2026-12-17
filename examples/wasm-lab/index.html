@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>scopedrift rug-pull lab</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="top">
+  <h1>Rug-pull lab</h1>
+  <p>Edit either tool catalog and see what the change lets an agent do. scopedrift runs in this page as WebAssembly; nothing you type leaves it.</p>
+</header>
+
+<main>
+  <div class="presets" id="presets" role="group" aria-label="Presets"></div>
+  <p class="summary" id="summary"></p>
+
+  <section class="editors" aria-label="Catalogs">
+    <div class="editor">
+      <label for="before">Before <span>the catalog you approved</span></label>
+      <textarea id="before" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"></textarea>
+      <p class="hidden-chars" id="before-chars"></p>
+    </div>
+    <div class="editor">
+      <label for="after">After <span>the catalog served now</span></label>
+      <textarea id="after" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"></textarea>
+      <p class="hidden-chars" id="after-chars"></p>
+    </div>
+  </section>
+
+  <section class="result" id="result" data-state="loading" aria-label="Result">
+    <div class="verdict">
+      <p class="status" id="status" role="status">Loading the module</p>
+      <p class="counts" id="counts"></p>
+      <label class="policy" for="policy">Fail on
+        <select id="policy">
+          <option value="widening">widening</option>
+          <option value="description">description</option>
+          <option value="any">any change</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="tabs" role="tablist" aria-label="Output">
+      <button role="tab" id="tab-findings" aria-controls="panel-findings" aria-selected="true">Findings</button>
+      <button role="tab" id="tab-terminal" aria-controls="panel-terminal" aria-selected="false" tabindex="-1">Terminal</button>
+      <button role="tab" id="tab-evidence" aria-controls="panel-evidence" aria-selected="false" tabindex="-1">Evidence JSON</button>
+    </div>
+    <div role="tabpanel" id="panel-findings" aria-labelledby="tab-findings" tabindex="0"></div>
+    <div role="tabpanel" id="panel-terminal" aria-labelledby="tab-terminal" tabindex="0" hidden>
+      <pre id="terminal"></pre>
+    </div>
+    <div role="tabpanel" id="panel-evidence" aria-labelledby="tab-evidence" tabindex="0" hidden>
+      <div class="actions">
+        <button id="copy">Copy</button>
+        <button id="download">Download</button>
+      </div>
+      <pre id="evidence"></pre>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <p>A pass covers the declared contract only. It does not show what the server does when a tool is called, and description checks are heuristics.</p>
+</footer>
+</body>
+</html>

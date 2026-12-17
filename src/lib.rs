@@ -9,16 +9,21 @@
 
 #![forbid(unsafe_code)]
 
+pub mod confusable;
 pub mod cross;
 pub mod diff;
 pub mod error;
+pub mod evidence;
 pub mod git;
 pub mod heuristic;
 pub mod json;
 pub mod lockfile;
 pub mod model;
 pub mod parse;
+pub mod path;
 pub mod probe;
+pub mod probe_http;
+pub mod refs;
 pub mod render;
 pub mod sha256;
 pub mod sign;
@@ -31,17 +36,20 @@ pub use diff::{
     DiffReport, DiffSummary, FailOn, Finding, FindingKind, Severity, StaleWaiver, diff_catalogs,
 };
 pub use error::{Error, Result};
+pub use evidence::{EVIDENCE_SCHEMA, Evidence, Outcome, SCOPEDRIFT_NON_CLAIMS, Subject};
 pub use lockfile::{LOCKFILE_FORMAT, LockedTool, Lockfile};
 pub use model::{
     ApprovalLevel, Catalog, EffectLevel, InputFormat, ManifestPolicy, McpAnnotations, ToolSpec,
 };
 pub use parse::{FormatSelection, parse_catalog};
 pub use probe::{
-    ClientIdentity, EquivocationDelta, ProbeCapture, ProbeReport, probe_equivocation,
-    probe_mcp_stdio,
+    ClientIdentity, EquivocationDelta, PROBE_NON_CLAIMS, ProbeCapture, ProbeReport, ProbeTarget,
+    probe_equivocation, probe_mcp_http, probe_mcp_stdio, probe_target_equivocation,
 };
+pub use probe_http::HttpEndpoint;
+pub use refs::{RefRefusal, resolve_local_refs};
 pub use sign::{
-    DEFAULT_SSH_NAMESPACE, sha256_bytes_hex, sign_file_ssh, verify_bytes_ssh,
+    DEFAULT_SSH_NAMESPACE, sha256_bytes_hex, sign_bytes_ssh, sign_file_ssh, verify_bytes_ssh,
     verify_lockfile_sha256,
 };
 pub use waiver::{Waiver, apply_waivers, parse_waivers};

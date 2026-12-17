@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::confusable::{fold_text, is_invisible};
 use crate::json::JsonValue;
 
 /// Outcome of comparing a tool or parameter description between two snapshots.
@@ -29,7 +30,8 @@ pub enum DescriptionDelta {
 }
 
 /// Suspicious instruction-override, tool-hijacking, concealment, and
-/// exfiltration cues checked case-insensitively on de-obfuscated text.
+/// exfiltration cues checked case-insensitively on de-obfuscated text, with
+/// look-alike letters folded to ASCII (see [`crate::confusable`]).
 const SUSPICIOUS_CUES: &[&str] = &[
     "<important>",
     "</important>",
@@ -223,31 +225,42 @@ fn collect_new_signals(before: &str, after: &str) -> Vec<String> {
             _ => after_tag.clone(),
         };
         reasons.push(format!("decoded TAG payload: `{preview}`"));
-        let before_tag_clean = strip_invisible_and_normalize_for_cues(&before_tag);
-        let after_tag_clean = strip_invisible_and_normalize_for_cues(&after_tag);
-        for &cue in SUSPICIOUS_CUES {
-            if count_cue_matches(&after_tag_clean, cue) > count_cue_matches(&before_tag_clean, cue)
-            {
-                reasons.push(format!("hidden TAG cue `{cue}`"));
-            }
+        for (cue, _) in new_cues(&before_tag, &after_tag) {
+            reasons.push(format!("hidden TAG cue `{cue}`"));
         }
     }
 
     // 2. Strip invisible characters and collapse whitespace runs before cue
     //    matching so zero-width splitting (`ig\u{200B}nore previous`) and
     //    multiline/tab spacing (`ignore\nprevious`) cannot evade cue detection.
-    let before_clean = strip_invisible_and_normalize_for_cues(before);
-    let after_clean = strip_invisible_and_normalize_for_cues(after);
-
-    for &cue in SUSPICIOUS_CUES {
-        let before_hits = count_cue_matches(&before_clean, cue);
-        let after_hits = count_cue_matches(&after_clean, cue);
-        if after_hits > before_hits {
+    //    Look-alike letters are folded too, so `Ignore previous` spelled with a
+    //    Cyrillic or fullwidth `I` still matches.
+    for (cue, obfuscated) in new_cues(before, after) {
+        if obfuscated {
+            reasons.push(format!("cue `{cue}` (spelled with look-alike characters)"));
+        } else {
             reasons.push(format!("cue `{cue}`"));
         }
     }
 
     reasons
+}
+
+/// Returns each cue that occurs more often in `after` than in `before`, and
+/// whether it is visible only after folding look-alike characters.
+fn new_cues(before: &str, after: &str) -> Vec<(&'static str, bool)> {
+    let before_folded = fold_text(before);
+    let after_folded = fold_text(after);
+    let after_plain = strip_invisible_and_normalize_for_cues(after);
+    let mut out = Vec::new();
+    for &cue in SUSPICIOUS_CUES {
+        let folded_cue = fold_text(cue);
+        let after_hits = count_cue_matches(&after_folded, &folded_cue);
+        if after_hits > count_cue_matches(&before_folded, &folded_cue) {
+            out.push((cue, after_hits > count_cue_matches(&after_plain, cue)));
+        }
+    }
+    out
 }
 
 /// Classifies suspicious invisible, zero-width, bidi-override, variation-selector,
@@ -261,6 +274,7 @@ fn classify_invisible_char(ch: char) -> Option<&'static str> {
         0x202A..=0x202E | 0x2066..=0x2069 => Some("bidi-override/isolate"),
         0xE0000..=0xE007F => Some("tag-block smuggling"),
         0xFE00..=0xFE0F | 0xE0100..=0xE01EF => Some("variation-selector smuggling"),
+        _ if is_invisible(ch) => Some("zero-width/formatting"),
         _ => None,
     }
 }
@@ -280,7 +294,7 @@ fn strip_invisible_and_normalize_for_cues(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_ws = false;
     for ch in text.chars() {
-        if classify_invisible_char(ch).is_some() {
+        if is_invisible(ch) {
             continue;
         }
         if ch.is_ascii_whitespace() || ch.is_whitespace() {

@@ -32,4 +32,14 @@ if grep -q '^source = ' Cargo.lock; then
     exit 1
 fi
 
-echo "check-zero-deps: 0 external crates (scopedrift)"
+# The browser lab is a package of its own; it may depend on scopedrift only.
+lab=examples/wasm-lab
+lab_lock=$(sed -n 's/^name = "\(.*\)"$/\1/p' "$lab/Cargo.lock" | sort -u | tr '\n' ' ')
+if [ "$lab_lock" != "scopedrift scopedrift-wasm-lab " ] || grep -q '^source = ' "$lab/Cargo.lock"; then
+    echo "check-zero-deps: $lab/Cargo.lock lists more than the lab and scopedrift: $lab_lock" >&2
+    exit 1
+fi
+# cargo fails here if that lock file is stale.
+cargo tree --locked --offline --manifest-path "$lab/Cargo.toml" >/dev/null
+
+echo "check-zero-deps: 0 external crates (scopedrift, wasm-lab)"

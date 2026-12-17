@@ -11,30 +11,40 @@ use std::time::Duration;
 use scopedrift::cross::{NamedCatalog, audit_fleet};
 use scopedrift::diff::{FailOn, diff_catalogs};
 use scopedrift::error::{Error, Result};
+use scopedrift::evidence::{Evidence, Subject};
 use scopedrift::git::{parse_rev_range, read_git_blob};
+use scopedrift::json::JsonValue;
 use scopedrift::lockfile::Lockfile;
 use scopedrift::parse::{FormatSelection, parse_catalog};
-use scopedrift::probe::{ClientIdentity, probe_equivocation};
+use scopedrift::probe::{ClientIdentity, ProbeTarget, probe_target_equivocation};
+use scopedrift::probe_http::HttpEndpoint;
 use scopedrift::render::{
     VERSION, render_diff_human_with_explain, render_diff_json, render_diff_sarif,
-    render_error_evidence_v1, render_error_sarif, render_evidence_v1, render_fleet_human,
-    render_fleet_json, render_lock_json, render_probe_human, render_probe_json,
+    render_error_sarif, render_fleet_human, render_fleet_json, render_lock_json,
+    render_probe_human, render_probe_json, sanitize_terminal,
 };
 use scopedrift::sign::{
-    DEFAULT_SSH_NAMESPACE, sign_file_ssh, verify_bytes_ssh, verify_lockfile_sha256,
+    DEFAULT_SSH_NAMESPACE, sign_bytes_ssh, signature_path, verify_bytes_ssh, verify_lockfile_sha256,
 };
 use scopedrift::waiver::{apply_waivers, parse_waivers};
 
 const EXIT_CLEAN: u8 = 0;
-const EXIT_VIOLATION: u8 = 1;
 const EXIT_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    let args: Result<Vec<String>> = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string().map_err(|raw| {
+                Error::Usage(format!("argument `{}` is not valid UTF-8", raw.display()))
+            })
+        })
+        .collect();
+    match args.and_then(|args| run(&args)) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
-            let _ = writeln!(io::stderr(), "scopedrift: {err}");
+            let text = sanitize_terminal(&err.to_string());
+            let _ = writeln!(io::stderr(), "scopedrift: {text}");
             ExitCode::from(EXIT_ERROR)
         }
     }
@@ -69,6 +79,7 @@ fn run(args: &[String]) -> Result<u8> {
     }
 }
 
+#[derive(Default)]
 struct OutputSinks {
     json_output: bool,
     explain: bool,
@@ -76,26 +87,44 @@ struct OutputSinks {
     evidence_path: Option<PathBuf>,
 }
 
-fn write_error_sinks(command: &str, sinks: &OutputSinks, err: &Error) {
+/// Records an error (exit `2`) in the requested report files. A file that
+/// cannot be written is reported too, since a stale one may still be there.
+fn write_error_sinks(command: &str, sinks: &OutputSinks, err: &Error, subjects: &[Subject]) {
     let msg = err.to_string();
-    if let Some(p) = &sinks.sarif_path {
-        let _ = fs::write(p, render_error_sarif(command, &msg));
-    }
-    if let Some(p) = &sinks.evidence_path {
-        let _ = fs::write(p, render_error_evidence_v1(command, &msg));
-    }
+    let write = |path: &Option<PathBuf>, text: &dyn Fn() -> String| {
+        if let Some(p) = path
+            && let Err(e) = fs::write(p, text())
+        {
+            let note = format!("scopedrift: cannot write `{}`: {e}", p.display());
+            let _ = writeln!(io::stderr(), "{}", sanitize_terminal(&note));
+        }
+    };
+    write(&sinks.sarif_path, &|| render_error_sarif(command, &msg));
+    write(&sinks.evidence_path, &|| {
+        Evidence::for_error(command, &msg)
+            .with_subjects(subjects.iter().cloned())
+            .to_json()
+    });
+}
+
+/// Runs `body`, recording any error in the requested report files together with
+/// the inputs read so far.
+fn with_error_sinks(
+    command: &str,
+    sinks: &OutputSinks,
+    body: impl FnOnce(&mut Vec<Subject>) -> Result<u8>,
+) -> Result<u8> {
+    let mut subjects = Vec::new();
+    body(&mut subjects).inspect_err(|err| {
+        write_error_sinks(command, sinks, err, &subjects);
+    })
 }
 
 fn run_diff(args: &[String]) -> Result<u8> {
     let mut format = FormatSelection::Auto;
     let mut fail_on = FailOn::Widening;
     let mut waivers_path: Option<PathBuf> = None;
-    let mut sinks = OutputSinks {
-        json_output: false,
-        explain: false,
-        sarif_path: None,
-        evidence_path: None,
-    };
+    let mut sinks = OutputSinks::default();
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -154,16 +183,16 @@ fn run_diff(args: &[String]) -> Result<u8> {
         )));
     }
 
-    let exec = || -> Result<u8> {
-        let before_text = read_input(before_arg)?;
-        let after_text = read_input(after_arg)?;
+    with_error_sinks("diff", &sinks, |subjects| {
+        let before_text = read_input("before_catalog", before_arg, subjects)?;
+        let after_text = read_input("after_catalog", after_arg, subjects)?;
 
         let before_cat = parse_catalog(&before_text, format)?;
         let after_cat = parse_catalog(&after_text, format)?;
         let mut report = diff_catalogs(&before_cat, &after_cat);
 
         if let Some(path) = &waivers_path {
-            let waiver_text = fs::read_to_string(path)?;
+            let waiver_text = read_file("waivers", path, subjects)?;
             let waivers = parse_waivers(&waiver_text)?;
             apply_waivers(&mut report, &waivers);
         }
@@ -173,16 +202,10 @@ fn run_diff(args: &[String]) -> Result<u8> {
         } else {
             Some(after_arg.as_str())
         };
-        emit_diff_report("diff", &report, fail_on, &sinks, uri)
-    };
-
-    match exec() {
-        Ok(code) => Ok(code),
-        Err(err) => {
-            write_error_sinks("diff", &sinks, &err);
-            Err(err)
-        }
-    }
+        let evidence =
+            Evidence::for_diff("diff", &report, fail_on).with_subjects(std::mem::take(subjects));
+        emit_diff_report("diff", &report, fail_on, &sinks, uri, &evidence)
+    })
 }
 
 fn run_lock(args: &[String]) -> Result<u8> {
@@ -240,15 +263,20 @@ fn run_lock(args: &[String]) -> Result<u8> {
         )));
     }
 
-    let input_text = read_input(input_arg)?;
+    let input_text = read_input("catalog", input_arg, &mut Vec::new())?;
     let catalog = parse_catalog(&input_text, format)?;
     let lockfile = Lockfile::from_catalog(&catalog);
     let lock_toml = lockfile.to_toml();
 
     if let Some(out_path) = output_path {
+        // Sign the exact buffer that is written, before touching either file.
+        let signature = match sign_key {
+            Some(key) => Some(sign_bytes_ssh(&key, &namespace, lock_toml.as_bytes())?),
+            None => None,
+        };
         fs::write(&out_path, &lock_toml)?;
-        if let Some(key) = sign_key {
-            sign_file_ssh(&key, &namespace, &out_path)?;
+        if let Some(signature) = signature {
+            fs::write(signature_path(&out_path), signature)?;
         }
         if json_output {
             io::stdout().write_all(render_lock_json(&lockfile).as_bytes())?;
@@ -276,12 +304,7 @@ fn run_verify(args: &[String]) -> Result<u8> {
     let mut allowed_signers: Option<PathBuf> = None;
     let mut principal: Option<String> = None;
     let mut namespace = String::from(DEFAULT_SSH_NAMESPACE);
-    let mut sinks = OutputSinks {
-        json_output: false,
-        explain: false,
-        sarif_path: None,
-        evidence_path: None,
-    };
+    let mut sinks = OutputSinks::default();
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -361,8 +384,9 @@ fn run_verify(args: &[String]) -> Result<u8> {
         )));
     }
 
-    let exec = || -> Result<u8> {
-        let lock_text = fs::read_to_string(&lock_file_path)?;
+    with_error_sinks("verify", &sinks, |subjects| {
+        // Pin, signature, parse and receipt all use this one buffer.
+        let lock_text = read_file("lockfile", &lock_file_path, subjects)?;
         if let Some(expected) = &expect_lock_sha256 {
             verify_lockfile_sha256(lock_text.as_bytes(), expected)?;
         }
@@ -372,12 +396,12 @@ fn run_verify(args: &[String]) -> Result<u8> {
 
         let lockfile = Lockfile::parse(&lock_text)?;
 
-        let input_text = read_input(input_arg)?;
+        let input_text = read_input("current_catalog", input_arg, subjects)?;
         let current = parse_catalog(&input_text, format)?;
         let mut report = lockfile.verify(&current);
 
         if let Some(path) = &waivers_path {
-            let waiver_text = fs::read_to_string(path)?;
+            let waiver_text = read_file("waivers", path, subjects)?;
             let waivers = parse_waivers(&waiver_text)?;
             apply_waivers(&mut report, &waivers);
         }
@@ -387,16 +411,26 @@ fn run_verify(args: &[String]) -> Result<u8> {
         } else {
             Some(input_arg.as_str())
         };
-        emit_diff_report("verify", &report, fail_on, &sinks, uri)
-    };
-
-    match exec() {
-        Ok(code) => Ok(code),
-        Err(err) => {
-            write_error_sinks("verify", &sinks, &err);
-            Err(err)
+        let mut evidence = Evidence::for_diff("verify", &report, fail_on)
+            .with_subjects(std::mem::take(subjects))
+            .with_detail(
+                "lockfile_sha256_pin_checked",
+                JsonValue::Bool(expect_lock_sha256.is_some()),
+            )
+            .with_detail(
+                "lockfile_ssh_signature_verified",
+                JsonValue::Bool(sig_path.is_some()),
+            );
+        if let Some(ident) = &principal {
+            evidence = evidence
+                .with_detail("lockfile_ssh_principal", JsonValue::String(ident.clone()))
+                .with_detail(
+                    "lockfile_ssh_namespace",
+                    JsonValue::String(namespace.clone()),
+                );
         }
-    }
+        emit_diff_report("verify", &report, fail_on, &sinks, uri, &evidence)
+    })
 }
 
 #[allow(
@@ -410,12 +444,7 @@ fn run_git(args: &[String]) -> Result<u8> {
     let mut repo_dir: Option<PathBuf> = None;
     let mut waivers_path: Option<PathBuf> = None;
     let mut waivers_from_base: Option<String> = None;
-    let mut sinks = OutputSinks {
-        json_output: false,
-        explain: false,
-        sarif_path: None,
-        evidence_path: None,
-    };
+    let mut sinks = OutputSinks::default();
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -485,44 +514,55 @@ fn run_git(args: &[String]) -> Result<u8> {
         )));
     }
 
-    let exec = || -> Result<u8> {
+    with_error_sinks("git", &sinks, |subjects| {
         let (base_rev, head_rev) = parse_rev_range(revspec)?;
-        let before_text = read_git_blob(repo_dir.as_deref(), &base_rev, &rel_path)?;
-        let after_text = read_git_blob(repo_dir.as_deref(), &head_rev, &rel_path)?;
+        let mut read_blob = |role: &str, rev: &str, path: &str| -> Result<String> {
+            let text = read_git_blob(repo_dir.as_deref(), rev, path)?;
+            let name = format!("{rev}:{path}");
+            subjects.push(Subject::of_bytes(role, &name, text.as_bytes()));
+            Ok(text)
+        };
+        let before_text = read_blob("before_catalog", &base_rev, &rel_path)?;
+        let after_text = read_blob("after_catalog", &head_rev, &rel_path)?;
 
         let before_cat = parse_catalog(&before_text, format)?;
         let after_cat = parse_catalog(&after_text, format)?;
         let mut report = diff_catalogs(&before_cat, &after_cat);
 
         if let Some(base_waiver_rel) = &waivers_from_base {
-            let waiver_text = read_git_blob(repo_dir.as_deref(), &base_rev, base_waiver_rel)?;
+            let waiver_text = read_blob("waivers", &base_rev, base_waiver_rel)?;
             let waivers = parse_waivers(&waiver_text)?;
             apply_waivers(&mut report, &waivers);
         } else if let Some(path) = &waivers_path {
-            let waiver_text = fs::read_to_string(path)?;
+            let waiver_text = read_file("waivers", path, subjects)?;
             let waivers = parse_waivers(&waiver_text)?;
             apply_waivers(&mut report, &waivers);
         }
 
-        emit_diff_report("git", &report, fail_on, &sinks, Some(rel_path.as_str()))
-    };
-
-    match exec() {
-        Ok(code) => Ok(code),
-        Err(err) => {
-            write_error_sinks("git", &sinks, &err);
-            Err(err)
-        }
-    }
+        let evidence =
+            Evidence::for_diff("git", &report, fail_on).with_subjects(std::mem::take(subjects));
+        emit_diff_report(
+            "git",
+            &report,
+            fail_on,
+            &sinks,
+            Some(rel_path.as_str()),
+            &evidence,
+        )
+    })
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "CLI argument parsing and transport dispatch for `probe`"
+)]
 fn run_probe(args: &[String]) -> Result<u8> {
     let mut clients: Vec<ClientIdentity> = Vec::new();
     let mut repeats: usize = 1;
     let mut timeout_ms: u64 = 10_000;
     let mut output_path: Option<PathBuf> = None;
-    let mut json_output = false;
-    let mut explain = false;
+    let mut url: Option<String> = None;
+    let mut sinks = OutputSinks::default();
     let mut server_cmd: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -531,11 +571,17 @@ fn run_probe(args: &[String]) -> Result<u8> {
             print_probe_usage(&mut io::stdout())?;
             return Ok(EXIT_CLEAN);
         } else if arg == "--json" {
-            json_output = true;
+            sinks.json_output = true;
             i += 1;
         } else if arg == "--explain" {
-            explain = true;
+            sinks.explain = true;
             i += 1;
+        } else if let Some((val, step)) = take_option(args, i, "--url")? {
+            url = Some(val.to_owned());
+            i += step;
+        } else if let Some((val, step)) = take_option(args, i, "--evidence")? {
+            sinks.evidence_path = Some(PathBuf::from(val));
+            i += step;
         } else if let Some((val, step)) = take_option(args, i, "--as")? {
             clients.push(ClientIdentity::parse(val));
             i += step;
@@ -573,11 +619,16 @@ fn run_probe(args: &[String]) -> Result<u8> {
         }
     }
 
-    if server_cmd.is_empty() {
+    if server_cmd.is_empty() == url.is_none() {
         return Err(Error::Usage(String::from(
-            "`probe` requires a server command after `--`, e.g. `scopedrift probe -- node server.js`",
+            "`probe` requires either a server command after `--` (e.g. `scopedrift probe -- node server.js`) or `--url http://...`, not both",
         )));
     }
+    let endpoint = url.as_deref().map(HttpEndpoint::parse).transpose()?;
+    let target = match &endpoint {
+        Some(endpoint) => ProbeTarget::Http(endpoint),
+        None => ProbeTarget::Stdio(&server_cmd),
+    };
     let multi_view = clients.len() > 1 || repeats > 1;
     if clients.is_empty() {
         clients.push(ClientIdentity {
@@ -586,43 +637,43 @@ fn run_probe(args: &[String]) -> Result<u8> {
         });
     }
 
-    let report = probe_equivocation(
-        &server_cmd,
-        &clients,
-        repeats,
-        Duration::from_millis(timeout_ms),
-    )?;
-
-    if let Some(out_path) = output_path {
+    with_error_sinks("probe", &sinks, |subjects| {
+        let report = probe_target_equivocation(
+            target,
+            &clients,
+            repeats,
+            Duration::from_millis(timeout_ms),
+        )?;
         let mut merged = report.baseline.merged_tools_json.to_canonical_json();
         merged.push('\n');
-        fs::write(&out_path, merged)?;
-    } else if !multi_view && !json_output {
+        if let Some(out_path) = &output_path {
+            fs::write(out_path, &merged)?;
+            subjects.push(Subject::of_bytes(
+                "output_catalog",
+                &out_path.display().to_string(),
+                merged.as_bytes(),
+            ));
+        }
+        let evidence = Evidence::for_probe(&report).with_subjects(std::mem::take(subjects));
+        write_evidence(&sinks, &evidence)?;
+
         // Single-shot capture prints the merged `{"tools":[...]}` JSON directly so it
         // pipes straight into `scopedrift lock -` or `redeye manifest snapshot`.
-        let mut merged = report.baseline.merged_tools_json.to_canonical_json();
-        merged.push('\n');
-        io::stdout().write_all(merged.as_bytes())?;
-        return Ok(EXIT_CLEAN);
-    }
-
-    let rendered = if json_output {
-        render_probe_json(&report)
-    } else {
-        render_probe_human(&report, explain)
-    };
-    io::stdout().write_all(rendered.as_bytes())?;
-
-    if report.has_equivocation() {
-        Ok(EXIT_VIOLATION)
-    } else {
-        Ok(EXIT_CLEAN)
-    }
+        let rendered = if output_path.is_none() && !multi_view && !sinks.json_output {
+            merged
+        } else if sinks.json_output {
+            render_probe_json(&report)
+        } else {
+            render_probe_human(&report, sinks.explain)
+        };
+        io::stdout().write_all(rendered.as_bytes())?;
+        Ok(evidence.exit_code())
+    })
 }
 
 fn run_audit_fleet(args: &[String]) -> Result<u8> {
     let mut format = FormatSelection::Auto;
-    let mut json_output = false;
+    let mut sinks = OutputSinks::default();
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -631,8 +682,11 @@ fn run_audit_fleet(args: &[String]) -> Result<u8> {
             print_fleet_usage(&mut io::stdout())?;
             return Ok(EXIT_CLEAN);
         } else if arg == "--json" {
-            json_output = true;
+            sinks.json_output = true;
             i += 1;
+        } else if let Some((val, step)) = take_option(args, i, "--evidence")? {
+            sinks.evidence_path = Some(PathBuf::from(val));
+            i += step;
         } else if let Some((val, step)) = take_option(args, i, "--format")? {
             format = parse_format_arg(val)?;
             i += step;
@@ -657,42 +711,65 @@ fn run_audit_fleet(args: &[String]) -> Result<u8> {
         )));
     }
 
-    let mut catalogs = Vec::with_capacity(positionals.len());
-    for entry in &positionals {
-        let (label, path_str) = if let Some((lbl, p)) = entry.split_once('=')
-            && !lbl.is_empty()
-            && !p.is_empty()
-        {
-            (lbl.to_owned(), p)
+    let entries = label_fleet_entries(&positionals)?;
+    with_error_sinks("audit-fleet", &sinks, |subjects| {
+        let mut catalogs = Vec::with_capacity(entries.len());
+        for (server, path) in entries {
+            let text = read_file("fleet_catalog", Path::new(&path), subjects)?;
+            let catalog = parse_catalog(&text, format)?;
+            catalogs.push(NamedCatalog { server, catalog });
+        }
+        let report = audit_fleet(&catalogs);
+        let evidence = Evidence::for_fleet(&report).with_subjects(std::mem::take(subjects));
+        write_evidence(&sinks, &evidence)?;
+        let rendered = if sinks.json_output {
+            render_fleet_json(&report)
         } else {
-            let derived = Path::new(entry)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(entry.as_str())
-                .to_owned();
-            (derived, entry.as_str())
+            render_fleet_human(&report)
         };
-        let text = fs::read_to_string(path_str)?;
-        let catalog = parse_catalog(&text, format)?;
-        catalogs.push(NamedCatalog {
-            server: label,
-            catalog,
-        });
-    }
+        io::stdout().write_all(rendered.as_bytes())?;
+        Ok(evidence.exit_code())
+    })
+}
 
-    let report = audit_fleet(&catalogs);
-    let rendered = if json_output {
-        render_fleet_json(&report)
-    } else {
-        render_fleet_human(&report)
+/// Splits `[label=]path` arguments. Labels default to the file stem, or to the
+/// whole path when two stems collide: servers sharing a label would be audited
+/// as one and their cross-server findings lost.
+fn label_fleet_entries(args: &[String]) -> Result<Vec<(String, String)>> {
+    let stem = |path: &str| {
+        Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path)
+            .to_owned()
     };
-    io::stdout().write_all(rendered.as_bytes())?;
-
-    if report.has_findings() {
-        Ok(EXIT_VIOLATION)
-    } else {
-        Ok(EXIT_CLEAN)
+    let parsed: Vec<(Option<&str>, &str)> = args
+        .iter()
+        .map(|entry| match entry.split_once('=') {
+            Some((label, path)) if !label.is_empty() && !path.is_empty() => (Some(label), path),
+            _ => (None, entry.as_str()),
+        })
+        .collect();
+    let mut out: Vec<(String, String)> = Vec::with_capacity(parsed.len());
+    for &(label, path) in &parsed {
+        let shared = parsed
+            .iter()
+            .filter(|&&(_, p)| stem(p) == stem(path))
+            .count()
+            > 1;
+        let label = match label {
+            Some(label) => label.to_owned(),
+            None if shared => path.to_owned(),
+            None => stem(path),
+        };
+        if out.iter().any(|(seen, _)| *seen == label) {
+            return Err(Error::Usage(format!(
+                "`audit-fleet` server label `{label}` is used twice; name each catalog with `label=path`"
+            )));
+        }
+        out.push((label, path.to_owned()));
     }
+    Ok(out)
 }
 
 fn emit_diff_report(
@@ -701,41 +778,55 @@ fn emit_diff_report(
     fail_on: FailOn,
     sinks: &OutputSinks,
     artifact_uri: Option<&str>,
+    evidence: &Evidence,
 ) -> Result<u8> {
-    let exit_code = if report.has_violation(fail_on) {
-        EXIT_VIOLATION
-    } else {
-        EXIT_CLEAN
-    };
     if let Some(path) = &sinks.sarif_path {
         fs::write(
             path,
             render_diff_sarif(command, report, fail_on, artifact_uri),
         )?;
     }
-    if let Some(path) = &sinks.evidence_path {
-        fs::write(
-            path,
-            render_evidence_v1(command, report, fail_on, exit_code),
-        )?;
-    }
+    write_evidence(sinks, evidence)?;
     let rendered = if sinks.json_output {
         render_diff_json(command, report, fail_on)
     } else {
         render_diff_human_with_explain(command, report, fail_on, sinks.explain)
     };
     io::stdout().write_all(rendered.as_bytes())?;
-    Ok(exit_code)
+    Ok(evidence.exit_code())
 }
 
-fn read_input(path: &str) -> Result<String> {
-    if path == "-" {
-        let mut buf = String::new();
-        io::stdin().read_to_string(&mut buf)?;
-        Ok(buf)
-    } else {
-        Ok(fs::read_to_string(path)?)
+fn write_evidence(sinks: &OutputSinks, evidence: &Evidence) -> Result<()> {
+    if let Some(path) = &sinks.evidence_path {
+        fs::write(path, evidence.to_json())?;
     }
+    Ok(())
+}
+
+fn read_input(role: &str, path: &str, subjects: &mut Vec<Subject>) -> Result<String> {
+    if path == "-" {
+        let mut bytes = Vec::new();
+        io::stdin().read_to_end(&mut bytes)?;
+        bind_input(role, "<stdin>", bytes, subjects)
+    } else {
+        read_file(role, Path::new(path), subjects)
+    }
+}
+
+fn read_file(role: &str, path: &Path, subjects: &mut Vec<Subject>) -> Result<String> {
+    let name = path.display().to_string();
+    bind_input(role, &name, fs::read(path)?, subjects)
+}
+
+/// Records the digest of the bytes just read, then decodes that same buffer.
+fn bind_input(
+    role: &str,
+    name: &str,
+    bytes: Vec<u8>,
+    subjects: &mut Vec<Subject>,
+) -> Result<String> {
+    subjects.push(Subject::of_bytes(role, name, &bytes));
+    String::from_utf8(bytes).map_err(|_| Error::Schema(format!("`{name}` is not valid UTF-8")))
 }
 
 fn take_option<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<Option<(&'a str, usize)>> {
@@ -793,8 +884,8 @@ fn print_usage(w: &mut dyn io::Write) -> io::Result<()> {
          \x20 scopedrift lock <input> [-o|--output <file>] [--format <fmt>] [--sign-key <key>] [--namespace <ns>] [--json]\n\
          \x20 scopedrift verify <input> --lock <file> [--expect-lock-sha256 <hex>] [--sig <file> --allowed-signers <file> --principal <id>] [--waivers <file>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
          \x20 scopedrift git <base>..<head> --path <file> [--repo <dir>] [--waivers-from-base <file>|--waivers <file>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
-         \x20 scopedrift probe [--as <client[:ver]>]... [--repeat <N>] [--timeout-ms <N>] [-o <file>] [--explain] [--json] -- <server-cmd> [args...]\n\
-         \x20 scopedrift audit-fleet [--format <fmt>] [--json] <[label=]file1> <[label=]file2> [...]\n\n\
+         \x20 scopedrift probe [--as <client[:ver]>]... [--repeat <N>] [--timeout-ms <N>] [-o <file>] [--evidence <file>] [--explain] [--json] (-- <server-cmd> [args...] | --url http://<host>[:port]/<path>)\n\
+         \x20 scopedrift audit-fleet [--format <fmt>] [--evidence <file>] [--json] <[label=]file1> <[label=]file2> [...]\n\n\
          EXIT CODES:\n\
          \x20 0  Clean / within policy (or all violating findings covered by valid waivers)\n\
          \x20 1  Policy violation (unwaived drift, equivocation, or cross-server finding detected)\n\
@@ -840,8 +931,8 @@ fn print_probe_usage(w: &mut dyn io::Write) -> io::Result<()> {
     writeln!(
         w,
         "USAGE:\n\
-         \x20 scopedrift probe [--as <client[:ver]>]... [--repeat <N>] [--timeout-ms <N>] [-o <file.json>] [--explain] [--json] -- <server-cmd> [args...]\n\n\
-         Captures a complete paginated MCP tools/list catalog over stdio, or detects client/temporal equivocation across multiple `--as` identities or `--repeat` passes."
+         \x20 scopedrift probe [--as <client[:ver]>]... [--repeat <N>] [--timeout-ms <N>] [-o <file.json>] [--evidence <file>] [--explain] [--json] (-- <server-cmd> [args...] | --url http://<host>[:port]/<path>)\n\n\
+         Captures a complete paginated MCP tools/list catalog over stdio or plaintext Streamable HTTP, or detects client/temporal equivocation across multiple `--as` identities or `--repeat` passes."
     )
 }
 
@@ -849,7 +940,7 @@ fn print_fleet_usage(w: &mut dyn io::Write) -> io::Result<()> {
     writeln!(
         w,
         "USAGE:\n\
-         \x20 scopedrift audit-fleet [--format auto|mcp|openai|anthropic|manifest] [--json] <[label=]file1> <[label=]file2> [...]\n\n\
+         \x20 scopedrift audit-fleet [--format auto|mcp|openai|anthropic|manifest] [--evidence <file>] [--json] <[label=]file1> <[label=]file2> [...]\n\n\
          Audits multiple server catalogs for cross-server tool shadowing, confusable names, and private-read + external-egress pairs."
     )
 }

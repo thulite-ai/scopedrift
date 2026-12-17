@@ -20,9 +20,10 @@ Only the latest release gets fixes.
   - The TOML parser enforces a nesting depth limit and rejects duplicate keys
     and duplicate tables.
   - Duplicate tool names within a single catalog are rejected.
-  - Tool descriptions are treated as untrusted text: JSON output escapes all
-    control characters and special characters; terminal output should not be
-    interpreted by escape-sequence parsers.
+  - Tool descriptions are treated as untrusted text: JSON and terminal output
+    escape control, bidi and invisible characters.
+  - `$ref` expansion is bounded in chain length, nesting and size. References
+    are never fetched.
 - **Lockfile integrity (`SCOPEDRIFT-LOCK-1`) and optional authenticity.**
   `verify` recomputes every per-tool canonical SHA-256 digest and the
   whole-catalog digest from the embedded canonical tool specs; this detects
@@ -40,10 +41,15 @@ Only the latest release gets fixes.
 - **Incomplete pagination fails closed.** MCP `tools/list` snapshots containing
   a non-null `nextCursor` (including `""`, per MCP 2026-07-28) or non-complete
   `resultType` fail closed with exit code 2.
-- **Live stdio probe boundaries.** `scopedrift probe` enforces hard caps on
-  page count, line length, total session bytes, and wall-clock timeout. A clean
-  probe proves consistency only across the observed client identities and
-  repetitions; a malicious server can still fingerprint timing or environment.
+- **Live probe boundaries.** `scopedrift probe -- <cmd>` runs the server you
+  name with your privileges; it is not a sandbox. The probe enforces hard caps
+  on page count, message size, total session bytes, and wall-clock timeout, and
+  on Unix kills the server's process group when a capture ends. A process that
+  leaves the group with `setsid` survives. `--url` speaks plaintext HTTP and
+  does not authenticate the server. A clean probe shows consistency only across
+  the observed client identities and repetitions; a malicious server can still
+  recognize the probe by timing, environment, the shape of its requests, or
+  callbacks it leaves unanswered.
 - **Safe Git invocation.** `scopedrift git` strictly validates `<base>..<head>`
   and `--path`, rejecting option-like strings starting with `-`, `..` path
   traversal, NUL/control bytes, and passes `--no-textconv --end-of-options ... --`
@@ -58,8 +64,8 @@ Only the latest release gets fixes.
   and manifests. It does not audit the runtime implementation of an MCP server
   or guarantee that a tool obeys its declared `readOnlyHint` or policy.
 - Description-level prompt-injection detection (`SUSPICIOUS_DESCRIPTION`) is a
-  **heuristic** over newly introduced instruction/exfiltration cues and
-  invisible Unicode characters. It catches common rug-pull and smuggling
+  **heuristic** over newly introduced instruction/exfiltration cues,
+  look-alike letters (a curated table), and invisible Unicode characters. It catches common rug-pull and smuggling
   patterns, not arbitrary natural-language social engineering.
 - Regular-expression containment (`pattern` changes) is undecidable in general
   for arbitrary dialect extensions; `scopedrift` fails closed by treating any

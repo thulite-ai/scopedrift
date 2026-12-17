@@ -5,8 +5,8 @@
 //! standard Git/OpenSSH `allowed_signers` trust anchors and hardware keys.
 
 use std::io::Write as _;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 use crate::error::{Error, Result};
 use crate::sha256::{Sha256, is_valid_sha256_hex};
@@ -42,35 +42,56 @@ pub fn verify_lockfile_sha256(lock_bytes: &[u8], expected_hex: &str) -> Result<S
     Ok(actual)
 }
 
-/// Signs `target_file` using `ssh-keygen -Y sign`, writing `<target_file>.sig`.
+/// Signs `payload` with `ssh-keygen -Y sign` and returns the armored detached
+/// signature.
+///
+/// The bytes travel over stdin, so the signature covers exactly the buffer the
+/// caller hashed, never a file that could change in between.
 ///
 /// # Errors
 /// Returns [`Error::Usage`] on unsafe argument values or [`Error::Signature`]
 /// if `ssh-keygen` fails.
-pub fn sign_file_ssh(key_path: &Path, namespace: &str, target_file: &Path) -> Result<()> {
+pub fn sign_bytes_ssh(key_path: &Path, namespace: &str, payload: &[u8]) -> Result<Vec<u8>> {
     validate_ssh_namespace(namespace)?;
-    reject_leading_dash(key_path, "--sign-key")?;
-    reject_leading_dash(target_file, "target file")?;
-
-    let out = Command::new("ssh-keygen")
-        .arg("-Y")
-        .arg("sign")
-        .arg("-f")
-        .arg(key_path)
-        .arg("-n")
-        .arg(namespace)
-        .arg(target_file)
-        .output()
-        .map_err(|e| Error::Signature(format!("failed to execute `ssh-keygen`: {e}")))?;
-
+    let key_arg = safe_path_arg(key_path, "--sign-key")?;
+    let mut command = Command::new("ssh-keygen");
+    command
+        .args(["-Y", "sign", "-f"])
+        .arg(key_arg)
+        .args(["-n", namespace]);
+    let out = run_with_stdin(command, payload)?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(Error::Signature(format!(
             "`ssh-keygen -Y sign` failed: {}",
-            stderr.trim()
+            String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
+    if !out.stdout.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
+        return Err(Error::Signature(String::from(
+            "`ssh-keygen -Y sign` returned no signature",
+        )));
+    }
+    Ok(out.stdout)
+}
+
+/// Reads `target_file` once, signs those bytes, and writes `<target_file>.sig`.
+///
+/// # Errors
+/// Returns [`Error::Usage`] on unsafe argument values, [`Error::Io`] if a file
+/// cannot be read or written, or [`Error::Signature`] if `ssh-keygen` fails.
+pub fn sign_file_ssh(key_path: &Path, namespace: &str, target_file: &Path) -> Result<()> {
+    safe_path_arg(target_file, "target file")?;
+    let signature = sign_bytes_ssh(key_path, namespace, &std::fs::read(target_file)?)?;
+    std::fs::write(signature_path(target_file), signature)?;
     Ok(())
+}
+
+/// Detached signature path for `file`: the same name with `.sig` appended.
+#[must_use]
+pub fn signature_path(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".sig");
+    PathBuf::from(name)
 }
 
 /// Verifies `payload` against a detached OpenSSH signature using
@@ -88,35 +109,16 @@ pub fn verify_bytes_ssh(
 ) -> Result<()> {
     validate_ssh_namespace(namespace)?;
     validate_principal(principal)?;
-    reject_leading_dash(sig_path, "--sig")?;
-    reject_leading_dash(allowed_signers, "--allowed-signers")?;
+    let sig_arg = safe_path_arg(sig_path, "--sig")?;
+    let signers_arg = safe_path_arg(allowed_signers, "--allowed-signers")?;
 
-    let mut child = Command::new("ssh-keygen")
-        .arg("-Y")
-        .arg("verify")
-        .arg("-f")
-        .arg(allowed_signers)
-        .arg("-I")
-        .arg(principal)
-        .arg("-n")
-        .arg(namespace)
-        .arg("-s")
-        .arg(sig_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::Signature(format!("failed to execute `ssh-keygen`: {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(payload)
-            .map_err(|e| Error::Signature(format!("failed piping payload to `ssh-keygen`: {e}")))?;
-    }
-
-    let out = child
-        .wait_with_output()
-        .map_err(|e| Error::Signature(format!("failed waiting on `ssh-keygen`: {e}")))?;
+    let mut command = Command::new("ssh-keygen");
+    command
+        .args(["-Y", "verify", "-f"])
+        .arg(signers_arg)
+        .args(["-I", principal, "-n", namespace, "-s"])
+        .arg(sig_arg);
+    let out = run_with_stdin(command, payload)?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -155,15 +157,44 @@ fn validate_principal(principal: &str) -> Result<()> {
     Ok(())
 }
 
-fn reject_leading_dash(path: &Path, label: &str) -> Result<()> {
-    if path
-        .to_str()
-        .is_some_and(|s| s.starts_with('-') || s.chars().any(char::is_control))
-    {
+/// Validates a path and returns it in a form `ssh-keygen` cannot read as an
+/// option: absolute, or starting with `./`.
+///
+/// The check works on raw bytes so a path that is not UTF-8 gets no exemption.
+fn safe_path_arg(path: &Path, label: &str) -> Result<PathBuf> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || bytes.starts_with(b"-") || bytes.iter().any(u8::is_ascii_control) {
         return Err(Error::Usage(format!(
             "unsafe {label} path `{}`",
             path.display()
         )));
     }
-    Ok(())
+    Ok(if path.is_absolute() {
+        path.to_owned()
+    } else {
+        Path::new(".").join(path)
+    })
+}
+
+fn run_with_stdin(mut command: Command, payload: &[u8]) -> Result<Output> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Error::Signature(format!("failed to execute `ssh-keygen`: {e}")))?;
+    let piped = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(payload),
+        None => Ok(()),
+    };
+    let out = child
+        .wait_with_output()
+        .map_err(|e| Error::Signature(format!("failed waiting on `ssh-keygen`: {e}")))?;
+    // When `ssh-keygen` quits early its own message explains the broken pipe.
+    match piped {
+        Err(e) if out.status.success() => Err(Error::Signature(format!(
+            "failed piping payload to `ssh-keygen`: {e}"
+        ))),
+        _ => Ok(out),
+    }
 }

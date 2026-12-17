@@ -9,8 +9,8 @@ scopedrift diff <before> <after> [--format <fmt>] [--fail-on <widening|descripti
 scopedrift lock <input> [-o|--output <file>] [--format <fmt>] [--sign-key <privkey>] [--namespace <ns>] [--json]
 scopedrift verify <input> --lock <file> [--format <fmt>] [--fail-on <widening|description|any>] [--expect-lock-sha256 <hex>] [--sig <file.sig> --allowed-signers <file> --principal <id> [--namespace <ns>]] [--waivers <file.toml>] [--explain] [--sarif <file>] [--evidence <file>] [--json]
 scopedrift git <base>..<head> --path <file> [--repo <dir>] [--format <fmt>] [--fail-on <widening|description|any>] [--waivers <file.toml> | --waivers-from-base <path>] [--explain] [--sarif <file>] [--evidence <file>] [--json]
-scopedrift probe [--as <name@version>]... [--repeat <n>] [--timeout-ms <ms>] [-o|--output <file>] [--explain] [--json] -- <server-cmd> [args...]
-scopedrift audit-fleet <catalog-1> <catalog-2> [catalog-n...] [--format <fmt>] [--json]
+scopedrift probe [--as <name@version>]... [--repeat <n>] [--timeout-ms <ms>] [-o|--output <file>] [--explain] [--evidence <file>] [--json] (-- <server-cmd> [args...] | --url http://<host>[:port]/<path>)
+scopedrift audit-fleet <[label=]catalog-1> <[label=]catalog-2> [...] [--format <fmt>] [--evidence <file>] [--json]
 ```
 
 ## Exit codes
@@ -64,22 +64,61 @@ reason = "Approved 4096-byte path limit in PR #42"
 ```
 
 - If the tool mutates again, `after_sha256` mismatches and `scopedrift` refuses the waiver automatically (`stale_waivers`, exit `1`).
+- `path` joins segments with `.`. Names taken from the catalog are escaped so a path has one meaning: `~` is written `~0`, `/` is `~1` and `.` is `~2`. A property literally named `a.b` appears as `inputSchema.properties.a~2b`.
 - In pull-request CI, pass `--waivers-from-base <repo-relative-path>` to `scopedrift git` so waivers are loaded from `<base>` via `git show`, blocking PR self-waivers.
 
 ## Lockfile integrity & SSH signing (`SCOPEDRIFT-LOCK-1`)
 
-- `scopedrift lock tools.json -o scopedrift.lock --sign-key ~/.ssh/ci_ed25519` writes `scopedrift.lock` and a detached OpenSSH signature `scopedrift.lock.sig` (namespace `scopedrift-lock`, delegated to `ssh-keygen -Y sign`).
+- `scopedrift lock tools.json -o scopedrift.lock --sign-key ~/.ssh/ci_ed25519` writes `scopedrift.lock` and a detached OpenSSH signature `scopedrift.lock.sig` (namespace `scopedrift-lock`, delegated to `ssh-keygen -Y sign`). The signed bytes are the bytes written, passed over stdin; if signing fails neither file is touched. Paths starting with `-` are refused.
 - `scopedrift verify - --lock scopedrift.lock --sig scopedrift.lock.sig --allowed-signers allowed_signers --principal ci@example.com` verifies the signature via `ssh-keygen -Y verify` before checking catalog integrity.
 - Alternatively, pin the raw lockfile bytes out of band with `--expect-lock-sha256 <64-hex>`.
 
 ## Constructive widening witnesses (`--explain`)
 
-For supported JSON Schema loosenings (`enum`, `const`, `type`, `required`, `additionalProperties`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minItems`, `maxItems`, `uniqueItems`, `minProperties`, `maxProperties`, `anyOf`, `oneOf`, `allOf`), `scopedrift` synthesizes a concrete JSON argument object and self-verifies it against an internal fail-closed JSON Schema validator:
+For a `SCHEMA_WIDENED` finding, `scopedrift` synthesizes a concrete JSON argument and checks it against both schemas with an internal validator:
 
-- **`verified`**: `validate(witness, before) == Some(false)` AND `validate(witness, after) == Some(true)`.
-- **`undecided`**: Schema uses unmodeled validation keywords (`pattern`, `format`, `$ref`, `not`, `if`/`then`/`else`, `dependentSchemas`, `unevaluatedProperties`, etc.) so no false witness is fabricated.
+- **`verified`**: `before` definitely rejects the value and `after` definitely accepts it.
+- **`undecided`**: no such value was found, or a schema that applies to it is not fully modeled, or either schema has a `$ref` that cannot be resolved.
+
+The validator works from an allow-list. These keywords are implemented: `type`, `enum`, `const`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` (integers), `minItems`, `maxItems`, `uniqueItems`, `items` (one schema), `minProperties`, `maxProperties`, `required`, `properties`, `additionalProperties`, `allOf`, `anyOf` and `oneOf`. Annotations (`title`, `description`, `default`, `examples`, `deprecated`, `readOnly`, `writeOnly`, `$comment`, `x-mcp-header`) are ignored. Any other keyword, a malformed value, or an unknown `$schema` leaves the schema undecided.
+
+## Local `$ref` resolution
+
+References of the form `#/...` that address a subschema (`#/$defs/Name`, `#/definitions/Name`, `#/properties/name`) are inlined before comparison, so a change to a shared definition is reported where it takes effect, with a witness. The definition itself gets a `CHANGED_NEUTRAL` note, plus `SUSPICIOUS_DESCRIPTION` or `DESCRIPTION_DRIFT` when its text changed.
+
+Constraints beside `$ref` apply together with the target in Draft 2019-09, 2020-12 and when `$schema` is absent.
+
+A changed schema is compared verbatim and fail-closed, with the reason listed in the receipt's `details.unresolved_refs` and `complete` set to `false`, when it contains:
+
+- a cycle, more than 32 chained references, nesting beyond 64 levels, or an expansion beyond 8 MiB;
+- an external reference, an anchor, or a pointer that does not address a subschema (nothing is fetched);
+- `$dynamicRef`, `$recursiveRef`, an embedded `$id`, or a constraint beside `$ref` in Draft 7 or earlier.
+
+## Probe transports
+
+| | stdio (`-- <cmd>`) | Streamable HTTP (`--url`) |
+| --- | --- | --- |
+| Scheme | child process | `http://` only; `https://` is refused with advice |
+| Responses | newline-delimited JSON | `application/json` or `text/event-stream` |
+| Session | one process per capture | `Mcp-Session-Id`, ended with `DELETE` |
+| Limits | 4 MiB per message, 32 MiB per capture, 128 pages, `--timeout-ms` | the same |
+| On timeout | the server's process group is killed | connections are closed |
+
+Both answer server `ping` requests and leave every other server request unanswered. A process that calls `setsid` leaves the group and survives the kill, but cannot delay the probe. The HTTP client does not follow redirects, accept content codings, or resume a dropped event stream. Receipts name the program or URL without arguments or query string, since those may carry credentials.
 
 ## SARIF 2.1.0 & `thulite-evidence-v1`
 
 - `--sarif <file>` writes SARIF 2.1.0 for GitHub Code Scanning. On exit `2` (parse error, incomplete pagination, signature failure), `scopedrift` still writes a valid SARIF envelope with `"executionSuccessful": false` so CI pipelines do not treat crashes as clean passes.
-- `--evidence <file>` writes a deterministic `thulite-evidence-v1` JSON receipt containing `outcome`, `complete`, `before_catalog_sha256`, `after_catalog_sha256`, `lockfile_sha256`, `claims`, and machine-readable `non_claims`.
+- `--evidence <file>` (`diff`, `verify`, `git`, `probe`, `audit-fleet`) writes a deterministic `thulite-evidence-v1` receipt with exactly these top-level keys:
+
+| Key | Value |
+| --- | --- |
+| `schema`, `tool`, `tool_version`, `command` | `"thulite-evidence-v1"`, `"scopedrift"`, the crate version, the subcommand |
+| `outcome` | `pass` or `fail` for a gate, `info` for a single-capture `probe`, `unknown` on exit `2` |
+| `complete` | `false` on any error or unresolved `$ref` in a changed schema |
+| `exit_code` | The process exit status |
+| `subjects` | `{role, name, sha256}` of the raw bytes of every input read, sorted |
+| `claims`, `non_claims` | What the run established, and what it did not |
+| `details` | Findings, witnesses, canonical catalog digests, probe captures |
+
+In every JSON output, control, bidi and invisible characters are written as `\uXXXX`.

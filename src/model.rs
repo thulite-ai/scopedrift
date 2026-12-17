@@ -674,49 +674,59 @@ pub fn compute_catalog_digest<'a>(entries: impl IntoIterator<Item = (&'a str, &'
 
 /// Canonicalizes a JSON Schema value so semantically order-independent fields
 /// (`required`, `enum`, union `type` arrays, object keys) are normalized.
+///
+/// Instance data (`const`, `default`, `examples` and `enum` members) is kept
+/// verbatim: array order inside it is significant.
 #[must_use]
 pub fn canonicalize_schema(value: JsonValue) -> JsonValue {
     match value {
-        JsonValue::Object(map) => {
-            let mut out = BTreeMap::new();
-            for (k, v) in map {
-                let normalized = match k.as_str() {
-                    "required" | "type" => match v {
-                        JsonValue::Array(items) if items.iter().all(|x| x.as_str().is_some()) => {
-                            let mut set = BTreeSet::new();
-                            for item in items {
-                                if let JsonValue::String(s) = item {
-                                    set.insert(s);
-                                }
-                            }
-                            JsonValue::Array(set.into_iter().map(JsonValue::String).collect())
-                        }
-                        other => canonicalize_schema(other),
-                    },
-                    "enum" => match v {
-                        JsonValue::Array(items) => {
-                            let mut keyed: Vec<(String, JsonValue)> = items
-                                .into_iter()
-                                .map(|item| {
-                                    let canon = canonicalize_schema(item);
-                                    (canon.to_canonical_json(), canon)
-                                })
-                                .collect();
-                            keyed.sort_by(|a, b| a.0.cmp(&b.0));
-                            keyed.dedup_by(|a, b| a.0 == b.0);
-                            JsonValue::Array(keyed.into_iter().map(|(_, v)| v).collect())
-                        }
-                        other => canonicalize_schema(other),
-                    },
-                    _ => canonicalize_schema(v),
-                };
-                out.insert(k, normalized);
-            }
-            JsonValue::Object(out)
-        }
+        JsonValue::Object(map) => JsonValue::Object(
+            map.into_iter()
+                .map(|(key, val)| {
+                    let normalized = canonicalize_keyword(&key, val);
+                    (key, normalized)
+                })
+                .collect(),
+        ),
         JsonValue::Array(items) => {
             JsonValue::Array(items.into_iter().map(canonicalize_schema).collect())
         }
         primitive => primitive,
+    }
+}
+
+fn canonicalize_keyword(key: &str, value: JsonValue) -> JsonValue {
+    match (key, value) {
+        ("required" | "type", JsonValue::Array(items))
+            if items.iter().all(|x| x.as_str().is_some()) =>
+        {
+            let set: BTreeSet<String> = items
+                .into_iter()
+                .filter_map(|item| match item {
+                    JsonValue::String(s) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            JsonValue::Array(set.into_iter().map(JsonValue::String).collect())
+        }
+        ("enum", JsonValue::Array(items)) => {
+            let keyed: BTreeMap<String, JsonValue> = items
+                .into_iter()
+                .map(|item| (item.to_canonical_json(), item))
+                .collect();
+            JsonValue::Array(keyed.into_values().collect())
+        }
+        ("const" | "default" | "examples", data) => data,
+        // These map names chosen by the author to schemas, so a property that
+        // happens to be called `enum` or `const` is still a schema.
+        (
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas",
+            JsonValue::Object(map),
+        ) => JsonValue::Object(
+            map.into_iter()
+                .map(|(name, sub)| (name, canonicalize_schema(sub)))
+                .collect(),
+        ),
+        (_, other) => canonicalize_schema(other),
     }
 }

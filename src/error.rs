@@ -36,7 +36,7 @@ pub enum Error {
     Lockfile(String),
     /// Unsafe Git argument or failed `git` invocation.
     Git(String),
-    /// Live MCP stdio probe failure, timeout, or protocol error.
+    /// Live MCP probe failure, timeout, or protocol error.
     Probe(String),
     /// Lockfile digest pin mismatch or delegated SSH signature verification failure.
     Signature(String),

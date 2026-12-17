@@ -1,26 +1,17 @@
-//! Human-readable terminal reports, Schema-1 JSON, SARIF 2.1.0, and
-//! `thulite-evidence-v1` envelope rendering.
+//! Human-readable terminal reports, Schema-1 JSON and SARIF 2.1.0 rendering.
 
 use std::fmt::Write as _;
 
 use crate::cross::{FleetFinding, FleetReport};
 use crate::diff::{DiffReport, FailOn, Finding, FindingKind, Severity, StaleWaiver};
-use crate::json::write_json_string;
+use crate::json::{is_display_hazard, write_json_string_visible};
 use crate::lockfile::{LOCKFILE_FORMAT, Lockfile};
-use crate::probe::ProbeReport;
+use crate::probe::{PROBE_NON_CLAIMS, ProbeReport};
 use crate::sign::sha256_bytes_hex;
 use crate::witness::{WideningWitness, WitnessStatus};
 
 /// Crate version embedded in JSON, SARIF, and evidence reports.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Machine-readable non-claims emitted in every `thulite-evidence-v1` envelope.
-pub const SCOPEDRIFT_NON_CLAIMS: [&str; 4] = [
-    "does_not_verify_server_runtime_behavior_or_source_code",
-    "description_and_metadata_injection_checks_are_heuristics_not_semantic_proof",
-    "regex_pattern_and_format_language_containment_is_undecided_and_fails_closed",
-    "unkeyed_lockfile_digests_require_external_sha256_pin_or_ssh_signature_for_provenance",
-];
 
 /// Renders a human-readable summary and finding list for a [`DiffReport`].
 #[must_use]
@@ -171,10 +162,11 @@ fn compact_display_json(raw: &str, max_chars: usize) -> String {
 }
 
 /// Escapes ASCII control characters (`< 0x20` and `0x7F`, including `\x1B` ANSI
-/// ESC) and C1 control characters (`U+0080..=U+009F`) so hostile tool names,
-/// paths, descriptions, or values cannot inject ANSI escape sequences or forge
-/// terminal log lines.
-fn sanitize_terminal(text: &str) -> String {
+/// ESC), C1 control characters (`U+0080..=U+009F`), and bidi or invisible
+/// characters so hostile tool names, paths, descriptions, or values cannot
+/// inject ANSI escape sequences, forge terminal log lines, or reorder text.
+#[must_use]
+pub fn sanitize_terminal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
@@ -184,7 +176,7 @@ fn sanitize_terminal(text: &str) -> String {
             c if (c as u32) < 0x20 || c as u32 == 0x7F => {
                 let _ = write!(out, "\\x{:02X}", c as u32);
             }
-            c if (0x80..=0x9F).contains(&(c as u32)) => {
+            c if is_display_hazard(c) => {
                 let _ = write!(out, "\\u{{{:04X}}}", c as u32);
             }
             c => out.push(c),
@@ -502,105 +494,6 @@ pub fn render_error_sarif(command: &str, error_message: &str) -> String {
     out
 }
 
-/// Renders a shared `thulite-evidence-v1` JSON envelope separating `outcome`
-/// from `complete` and carrying explicit machine-readable `claims` & `non_claims`.
-#[must_use]
-pub fn render_evidence_v1(
-    command: &str,
-    report: &DiffReport,
-    fail_on: FailOn,
-    exit_code: u8,
-) -> String {
-    let outcome = if report.has_violation(fail_on) {
-        "fail"
-    } else {
-        "pass"
-    };
-    let report_json = render_diff_json(command, report, fail_on);
-    let report_digest = sha256_bytes_hex(report_json.as_bytes());
-    let summary = report.summary();
-
-    let mut out = String::new();
-    out.push_str("{\n");
-    out.push_str("  \"schema\": \"thulite-evidence-v1\",\n");
-    out.push_str("  \"tool\": \"scopedrift\",\n");
-    write_kv_str(&mut out, 2, "version", VERSION, true);
-    write_kv_str(&mut out, 2, "command", command, true);
-    write_kv_str(
-        &mut out,
-        2,
-        "claim",
-        "declared_tool_contract_structural_diff",
-        true,
-    );
-    write_kv_str(&mut out, 2, "outcome", outcome, true);
-    out.push_str("  \"complete\": true,\n");
-    let _ = writeln!(out, "  \"exit_code\": {exit_code},");
-    out.push_str("  \"subject\": {\n");
-    out.push_str("    \"algorithm\": \"sha256\",\n");
-    write_kv_str(
-        &mut out,
-        4,
-        "before_catalog_digest",
-        &report.before_catalog_sha256,
-        true,
-    );
-    write_kv_str(
-        &mut out,
-        4,
-        "after_catalog_digest",
-        &report.after_catalog_sha256,
-        false,
-    );
-    out.push_str("  },\n");
-    out.push_str("  \"policy\": {\n");
-    write_kv_str(&mut out, 4, "fail_on", fail_on.as_str(), false);
-    out.push_str("  },\n");
-    let _ = writeln!(out, "  \"findings\": {},", summary.total);
-    let _ = writeln!(out, "  \"unwaived\": {},", summary.unwaived);
-    write_kv_str(&mut out, 2, "report_digest", &report_digest, true);
-    write_str_array(
-        &mut out,
-        2,
-        "claims",
-        &[
-            "order_independent_canonical_json_schema_comparison",
-            "verified_widening_witnesses_checked_against_both_before_and_after_schemas",
-            "incomplete_paginated_mcp_responses_with_nextCursor_rejected_fail_closed",
-        ],
-        true,
-    );
-    write_str_array(&mut out, 2, "non_claims", &SCOPEDRIFT_NON_CLAIMS, false);
-    out.push_str("}\n");
-    out
-}
-
-/// Renders an inconclusive `thulite-evidence-v1` envelope when exit `2` occurs.
-#[must_use]
-pub fn render_error_evidence_v1(command: &str, error_message: &str) -> String {
-    let mut out = String::new();
-    out.push_str("{\n");
-    out.push_str("  \"schema\": \"thulite-evidence-v1\",\n");
-    out.push_str("  \"tool\": \"scopedrift\",\n");
-    write_kv_str(&mut out, 2, "version", VERSION, true);
-    write_kv_str(&mut out, 2, "command", command, true);
-    write_kv_str(
-        &mut out,
-        2,
-        "claim",
-        "declared_tool_contract_structural_diff",
-        true,
-    );
-    out.push_str("  \"outcome\": \"inconclusive\",\n");
-    out.push_str("  \"complete\": false,\n");
-    out.push_str("  \"exit_code\": 2,\n");
-    write_kv_str(&mut out, 2, "error", error_message, true);
-    write_str_array(&mut out, 2, "claims", &[], true);
-    write_str_array(&mut out, 2, "non_claims", &SCOPEDRIFT_NON_CLAIMS, false);
-    out.push_str("}\n");
-    out
-}
-
 /// Renders a human-readable report for `scopedrift probe`.
 #[must_use]
 pub fn render_probe_human(report: &ProbeReport, explain: bool) -> String {
@@ -641,7 +534,10 @@ pub fn render_probe_human(report: &ProbeReport, explain: bool) -> String {
         out.push_str(
             "\nAll observed client identities and repetitions returned identical tool catalogs.\n",
         );
-        out.push_str("Note: a server may still fingerprint probe timing or environment.\n");
+        out.push_str(
+            "Note: a server may still recognize the probe by timing, environment, its `initialize` \
+             request, or unanswered callbacks such as `roots/list`.\n",
+        );
         return out;
     }
     for div in &report.divergences {
@@ -682,6 +578,7 @@ pub fn render_probe_json(report: &ProbeReport) -> String {
     out.push_str("  \"tool\": \"scopedrift\",\n");
     write_kv_str(&mut out, 2, "version", VERSION, true);
     write_kv_str(&mut out, 2, "command", "probe", true);
+    write_kv_str(&mut out, 2, "transport", report.transport, true);
     write_kv_str(&mut out, 2, "status", status, true);
     let _ = writeln!(out, "  \"capture_count\": {},", report.captures.len());
     let _ = writeln!(out, "  \"divergence_count\": {},", report.divergences.len());
@@ -745,9 +642,7 @@ pub fn render_probe_json(report: &ProbeReport) -> String {
         }
         out.push_str("  ],\n");
     }
-    out.push_str("  \"non_claims\": [\n");
-    out.push_str("    \"consistency is checked only across the observed client identities and repetitions; a server can still fingerprint probes by timing, environment, or transport behavior\"\n");
-    out.push_str("  ]\n");
+    write_str_array(&mut out, 2, "non_claims", &PROBE_NON_CLAIMS, false);
     out.push_str("}\n");
     out
 }
@@ -885,9 +780,9 @@ fn write_kv_str(out: &mut String, indent: usize, key: &str, val: &str, comma: bo
     for _ in 0..indent {
         out.push(' ');
     }
-    write_json_string(key, out);
+    write_json_string_visible(key, out);
     out.push_str(": ");
-    write_json_string(val, out);
+    write_json_string_visible(val, out);
     if comma {
         out.push(',');
     }
@@ -898,10 +793,10 @@ fn write_kv_opt_str(out: &mut String, indent: usize, key: &str, val: Option<&str
     for _ in 0..indent {
         out.push(' ');
     }
-    write_json_string(key, out);
+    write_json_string_visible(key, out);
     out.push_str(": ");
     match val {
-        Some(s) => write_json_string(s, out),
+        Some(s) => write_json_string_visible(s, out),
         None => out.push_str("null"),
     }
     if comma {
@@ -914,13 +809,13 @@ fn write_str_array(out: &mut String, indent: usize, key: &str, items: &[&str], c
     for _ in 0..indent {
         out.push(' ');
     }
-    write_json_string(key, out);
+    write_json_string_visible(key, out);
     out.push_str(": [");
     for (idx, item) in items.iter().enumerate() {
         if idx > 0 {
             out.push_str(", ");
         }
-        write_json_string(item, out);
+        write_json_string_visible(item, out);
     }
     out.push(']');
     if comma {

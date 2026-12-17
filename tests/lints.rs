@@ -288,7 +288,10 @@ fn zero_unsafe_anywhere_in_package() {
         }
     }
 
-    for root_file in ["src/lib.rs", "src/main.rs"] {
+    // The lab is a separate package, absent from the published crate.
+    let lab = "examples/wasm-lab/src/main.rs";
+    let lab = Path::new(ROOT).join(lab).exists().then_some(lab);
+    for root_file in ["src/lib.rs", "src/main.rs"].into_iter().chain(lab) {
         let squeezed = squeeze(&code_only(&read(root_file)));
         assert!(
             squeezed.contains("#![forbid(unsafe_code)]"),

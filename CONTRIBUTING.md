@@ -4,7 +4,9 @@ Thanks for looking. A few rules keep this codebase small, auditable, and fail-cl
 
 ## The rules
 
-1. **No dependencies.** The workspace is one crate and nothing else.
+1. **No dependencies.** The workspace is one crate and nothing else. The
+   browser lab in `examples/wasm-lab` is a separate package that depends only
+   on this one.
    `sh scripts/check-zero-deps.sh` must pass. If you need something a crate
    would give you, write the minimal, strict, well-tested piece you need.
 2. **Zero `unsafe` code.** The entire workspace sets `#![forbid(unsafe_code)]`.

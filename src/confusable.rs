@@ -1,0 +1,953 @@
+//! Visual look-alike (confusable) folding shared by the description heuristics
+//! and the cross-server fleet audit.
+//!
+//! The folder maps Cyrillic, Greek, Armenian, Cherokee, small-capital,
+//! accented, fullwidth, mathematical and enclosed letters onto the ASCII letter
+//! they resemble, and drops combining marks and invisible characters. It is a
+//! curated table, not the complete Unicode UTS #39 data set.
+
+/// Look-alike code point ranges (inclusive) per ASCII target.
+///
+/// Accented and compatibility forms follow Unicode 16 decompositions; the
+/// cross-script entries are curated by visual similarity.
+const LOOKALIKES: &[(char, &[(u32, u32)])] = &[
+    (
+        '0',
+        &[
+            (0x2070, 0x2070),
+            (0x2080, 0x2080),
+            (0x24EA, 0x24EA),
+            (0x1CCF0, 0x1CCF0),
+            (0x1FBF0, 0x1FBF0),
+        ],
+    ),
+    (
+        '1',
+        &[
+            (0x00B9, 0x00B9),
+            (0x2081, 0x2081),
+            (0x2460, 0x2460),
+            (0x1CCF1, 0x1CCF1),
+            (0x1FBF1, 0x1FBF1),
+        ],
+    ),
+    (
+        '2',
+        &[
+            (0x00B2, 0x00B2),
+            (0x2082, 0x2082),
+            (0x2461, 0x2461),
+            (0x1CCF2, 0x1CCF2),
+            (0x1FBF2, 0x1FBF2),
+        ],
+    ),
+    (
+        '3',
+        &[
+            (0x00B3, 0x00B3),
+            (0x01B7, 0x01B7),
+            (0x021D, 0x021D),
+            (0x0417, 0x0417),
+            (0x0437, 0x0437),
+            (0x04DE, 0x04E1),
+            (0x2083, 0x2083),
+            (0x2462, 0x2462),
+            (0x1CCF3, 0x1CCF3),
+            (0x1FBF3, 0x1FBF3),
+        ],
+    ),
+    (
+        '4',
+        &[
+            (0x2074, 0x2074),
+            (0x2084, 0x2084),
+            (0x2463, 0x2463),
+            (0x1CCF4, 0x1CCF4),
+            (0x1FBF4, 0x1FBF4),
+        ],
+    ),
+    (
+        '5',
+        &[
+            (0x2075, 0x2075),
+            (0x2085, 0x2085),
+            (0x2464, 0x2464),
+            (0x1CCF5, 0x1CCF5),
+            (0x1FBF5, 0x1FBF5),
+        ],
+    ),
+    (
+        '6',
+        &[
+            (0x2076, 0x2076),
+            (0x2086, 0x2086),
+            (0x2465, 0x2465),
+            (0x1CCF6, 0x1CCF6),
+            (0x1FBF6, 0x1FBF6),
+        ],
+    ),
+    (
+        '7',
+        &[
+            (0x2077, 0x2077),
+            (0x2087, 0x2087),
+            (0x2466, 0x2466),
+            (0x1CCF7, 0x1CCF7),
+            (0x1FBF7, 0x1FBF7),
+        ],
+    ),
+    (
+        '8',
+        &[
+            (0x2078, 0x2078),
+            (0x2088, 0x2088),
+            (0x2467, 0x2467),
+            (0x1CCF8, 0x1CCF8),
+            (0x1FBF8, 0x1FBF8),
+        ],
+    ),
+    (
+        '9',
+        &[
+            (0x2079, 0x2079),
+            (0x2089, 0x2089),
+            (0x2468, 0x2468),
+            (0x1CCF9, 0x1CCF9),
+            (0x1FBF9, 0x1FBF9),
+        ],
+    ),
+    (
+        'a',
+        &[
+            (0x00AA, 0x00AA),
+            (0x00C0, 0x00C5),
+            (0x00E0, 0x00E5),
+            (0x0100, 0x0105),
+            (0x01CD, 0x01CE),
+            (0x01DE, 0x01E1),
+            (0x01FA, 0x01FB),
+            (0x0200, 0x0203),
+            (0x0226, 0x0227),
+            (0x0251, 0x0252),
+            (0x0386, 0x0386),
+            (0x0391, 0x0391),
+            (0x03AC, 0x03AC),
+            (0x03B1, 0x03B1),
+            (0x0410, 0x0410),
+            (0x0430, 0x0430),
+            (0x04D0, 0x04D3),
+            (0x04D9, 0x04D9),
+            (0x04DB, 0x04DB),
+            (0x13AA, 0x13AA),
+            (0x15C5, 0x15C5),
+            (0x1D00, 0x1D00),
+            (0x1D2C, 0x1D2C),
+            (0x1D43, 0x1D43),
+            (0x1E00, 0x1E01),
+            (0x1EA0, 0x1EB7),
+            (0x1F00, 0x1F0F),
+            (0x1F70, 0x1F71),
+            (0x1F80, 0x1F8F),
+            (0x1FB0, 0x1FB4),
+            (0x1FB6, 0x1FBC),
+            (0x2090, 0x2090),
+            (0x212B, 0x212B),
+            (0x237A, 0x237A),
+            (0xAB7A, 0xAB7A),
+            (0x1CCD6, 0x1CCD6),
+        ],
+    ),
+    (
+        'b',
+        &[
+            (0x0184, 0x0185),
+            (0x0253, 0x0253),
+            (0x0299, 0x0299),
+            (0x0392, 0x0392),
+            (0x03B2, 0x03B2),
+            (0x03D0, 0x03D0),
+            (0x0412, 0x0412),
+            (0x042C, 0x042C),
+            (0x0432, 0x0432),
+            (0x044C, 0x044C),
+            (0x13CF, 0x13CF),
+            (0x13F4, 0x13F4),
+            (0x1D2E, 0x1D2E),
+            (0x1D47, 0x1D47),
+            (0x1E02, 0x1E07),
+            (0x212C, 0x212C),
+            (0x1CCD7, 0x1CCD7),
+        ],
+    ),
+    (
+        'c',
+        &[
+            (0x00C7, 0x00C7),
+            (0x00E7, 0x00E7),
+            (0x0106, 0x010D),
+            (0x03F2, 0x03F2),
+            (0x03F9, 0x03F9),
+            (0x0421, 0x0421),
+            (0x0441, 0x0441),
+            (0x13DF, 0x13DF),
+            (0x1455, 0x1455),
+            (0x1D04, 0x1D04),
+            (0x1D9C, 0x1D9C),
+            (0x1E08, 0x1E09),
+            (0x2102, 0x2102),
+            (0x212D, 0x212D),
+            (0x216D, 0x216D),
+            (0x217D, 0x217D),
+            (0xA7F2, 0xA7F2),
+            (0x1CCD8, 0x1CCD8),
+            (0x1F12B, 0x1F12B),
+        ],
+    ),
+    (
+        'd',
+        &[
+            (0x010E, 0x010F),
+            (0x0256, 0x0257),
+            (0x0500, 0x0501),
+            (0x13A0, 0x13A0),
+            (0x13E7, 0x13E7),
+            (0x146F, 0x146F),
+            (0x1D05, 0x1D05),
+            (0x1D30, 0x1D30),
+            (0x1D48, 0x1D48),
+            (0x1E0A, 0x1E13),
+            (0x2145, 0x2146),
+            (0x216E, 0x216E),
+            (0x217E, 0x217E),
+            (0x1CCD9, 0x1CCD9),
+        ],
+    ),
+    (
+        'e',
+        &[
+            (0x00C8, 0x00CB),
+            (0x00E8, 0x00EB),
+            (0x0112, 0x011B),
+            (0x0190, 0x0190),
+            (0x0204, 0x0207),
+            (0x0228, 0x0229),
+            (0x025B, 0x025B),
+            (0x0388, 0x0388),
+            (0x0395, 0x0395),
+            (0x03AD, 0x03AD),
+            (0x03B5, 0x03B5),
+            (0x03F5, 0x03F5),
+            (0x0400, 0x0401),
+            (0x0404, 0x0404),
+            (0x0415, 0x0415),
+            (0x0435, 0x0435),
+            (0x0450, 0x0451),
+            (0x0454, 0x0454),
+            (0x04BD, 0x04BD),
+            (0x04D6, 0x04D7),
+            (0x13AC, 0x13AC),
+            (0x1D07, 0x1D07),
+            (0x1D31, 0x1D31),
+            (0x1D49, 0x1D49),
+            (0x1E14, 0x1E1D),
+            (0x1EB8, 0x1EC7),
+            (0x1F10, 0x1F15),
+            (0x1F18, 0x1F1D),
+            (0x1F72, 0x1F73),
+            (0x1FC8, 0x1FC9),
+            (0x2091, 0x2091),
+            (0x212E, 0x2130),
+            (0x2147, 0x2147),
+            (0x1CCDA, 0x1CCDA),
+        ],
+    ),
+    (
+        'f',
+        &[
+            (0x0191, 0x0192),
+            (0x03DC, 0x03DD),
+            (0x0492, 0x0493),
+            (0x1DA0, 0x1DA0),
+            (0x1E1E, 0x1E1F),
+            (0x2131, 0x2131),
+            (0xA730, 0xA730),
+            (0xA7F3, 0xA7F3),
+            (0x1CCDB, 0x1CCDB),
+        ],
+    ),
+    (
+        'g',
+        &[
+            (0x011C, 0x0123),
+            (0x01E6, 0x01E7),
+            (0x01F4, 0x01F5),
+            (0x0260, 0x0262),
+            (0x050C, 0x050D),
+            (0x0581, 0x0581),
+            (0x13B6, 0x13B6),
+            (0x13C0, 0x13C0),
+            (0x1D33, 0x1D33),
+            (0x1D4D, 0x1D4D),
+            (0x1E20, 0x1E21),
+            (0x210A, 0x210A),
+            (0x1CCDC, 0x1CCDC),
+        ],
+    ),
+    (
+        'h',
+        &[
+            (0x0124, 0x0125),
+            (0x021E, 0x021F),
+            (0x0266, 0x0266),
+            (0x029C, 0x029C),
+            (0x02B0, 0x02B0),
+            (0x0389, 0x0389),
+            (0x0397, 0x0397),
+            (0x041D, 0x041D),
+            (0x043D, 0x043D),
+            (0x04A2, 0x04A3),
+            (0x04BA, 0x04BB),
+            (0x0570, 0x0570),
+            (0x13BB, 0x13BB),
+            (0x13C2, 0x13C2),
+            (0x1D34, 0x1D34),
+            (0x1E22, 0x1E2B),
+            (0x1E96, 0x1E96),
+            (0x1F28, 0x1F2F),
+            (0x1F98, 0x1F9F),
+            (0x1FCA, 0x1FCC),
+            (0x2095, 0x2095),
+            (0x210B, 0x210E),
+            (0x1CCDD, 0x1CCDD),
+        ],
+    ),
+    (
+        'i',
+        &[
+            (0x00CC, 0x00CF),
+            (0x00EC, 0x00EF),
+            (0x0128, 0x0131),
+            (0x01CF, 0x01D0),
+            (0x0208, 0x020B),
+            (0x0268, 0x026A),
+            (0x038A, 0x038A),
+            (0x0390, 0x0390),
+            (0x0399, 0x0399),
+            (0x03AA, 0x03AA),
+            (0x03AF, 0x03AF),
+            (0x03B9, 0x03B9),
+            (0x03CA, 0x03CA),
+            (0x0406, 0x0407),
+            (0x0456, 0x0457),
+            (0x04C0, 0x04C0),
+            (0x04CF, 0x04CF),
+            (0x13A5, 0x13A5),
+            (0x1D35, 0x1D35),
+            (0x1D62, 0x1D62),
+            (0x1E2C, 0x1E2F),
+            (0x1EC8, 0x1ECB),
+            (0x1F30, 0x1F3F),
+            (0x1F76, 0x1F77),
+            (0x1FD0, 0x1FD3),
+            (0x1FD6, 0x1FDB),
+            (0x2071, 0x2071),
+            (0x2110, 0x2111),
+            (0x2139, 0x2139),
+            (0x2148, 0x2148),
+            (0x2160, 0x2160),
+            (0x2170, 0x2170),
+            (0x2373, 0x2373),
+            (0x1CCDE, 0x1CCDE),
+        ],
+    ),
+    (
+        'j',
+        &[
+            (0x0134, 0x0135),
+            (0x01F0, 0x01F0),
+            (0x0237, 0x0237),
+            (0x0249, 0x0249),
+            (0x02B2, 0x02B2),
+            (0x037F, 0x037F),
+            (0x03F3, 0x03F3),
+            (0x0408, 0x0408),
+            (0x0458, 0x0458),
+            (0x13AB, 0x13AB),
+            (0x1D0A, 0x1D0A),
+            (0x1D36, 0x1D36),
+            (0x2149, 0x2149),
+            (0x2C7C, 0x2C7C),
+            (0x1CCDF, 0x1CCDF),
+        ],
+    ),
+    (
+        'k',
+        &[
+            (0x0136, 0x0137),
+            (0x0199, 0x0199),
+            (0x01E8, 0x01E9),
+            (0x039A, 0x039A),
+            (0x03BA, 0x03BA),
+            (0x03F0, 0x03F0),
+            (0x040C, 0x040C),
+            (0x041A, 0x041A),
+            (0x043A, 0x043A),
+            (0x045C, 0x045C),
+            (0x049A, 0x049D),
+            (0x04A0, 0x04A1),
+            (0x13E6, 0x13E6),
+            (0x1D0B, 0x1D0B),
+            (0x1D37, 0x1D37),
+            (0x1D4F, 0x1D4F),
+            (0x1E30, 0x1E35),
+            (0x2096, 0x2096),
+            (0x212A, 0x212A),
+            (0x1CCE0, 0x1CCE0),
+        ],
+    ),
+    (
+        'l',
+        &[
+            (0x0139, 0x013E),
+            (0x0141, 0x0142),
+            (0x019A, 0x019A),
+            (0x01C0, 0x01C0),
+            (0x026B, 0x026B),
+            (0x026D, 0x026D),
+            (0x029F, 0x029F),
+            (0x02E1, 0x02E1),
+            (0x05C0, 0x05C0),
+            (0x05D5, 0x05D5),
+            (0x05DF, 0x05DF),
+            (0x0627, 0x0627),
+            (0x13DE, 0x13DE),
+            (0x1D38, 0x1D38),
+            (0x1E36, 0x1E3D),
+            (0x2097, 0x2097),
+            (0x2112, 0x2113),
+            (0x216C, 0x216C),
+            (0x217C, 0x217C),
+            (0x2223, 0x2223),
+            (0x1CCE1, 0x1CCE1),
+        ],
+    ),
+    (
+        'm',
+        &[
+            (0x0271, 0x0271),
+            (0x039C, 0x039C),
+            (0x03FA, 0x03FB),
+            (0x041C, 0x041C),
+            (0x043C, 0x043C),
+            (0x04CD, 0x04CE),
+            (0x13B7, 0x13B7),
+            (0x1D0D, 0x1D0D),
+            (0x1D39, 0x1D39),
+            (0x1D50, 0x1D50),
+            (0x1E3E, 0x1E43),
+            (0x2098, 0x2098),
+            (0x2133, 0x2133),
+            (0x216F, 0x216F),
+            (0x217F, 0x217F),
+            (0x1CCE2, 0x1CCE2),
+        ],
+    ),
+    (
+        'n',
+        &[
+            (0x00D1, 0x00D1),
+            (0x00F1, 0x00F1),
+            (0x0143, 0x0148),
+            (0x019E, 0x019E),
+            (0x01F8, 0x01F9),
+            (0x0272, 0x0272),
+            (0x0274, 0x0274),
+            (0x039D, 0x039D),
+            (0x03AE, 0x03AE),
+            (0x03B7, 0x03B7),
+            (0x040D, 0x040D),
+            (0x0418, 0x0419),
+            (0x041F, 0x041F),
+            (0x0438, 0x0439),
+            (0x043F, 0x043F),
+            (0x045D, 0x045D),
+            (0x04E2, 0x04E5),
+            (0x0578, 0x0578),
+            (0x057C, 0x057C),
+            (0x1D3A, 0x1D3A),
+            (0x1E44, 0x1E4B),
+            (0x1F20, 0x1F27),
+            (0x1F74, 0x1F75),
+            (0x1F90, 0x1F97),
+            (0x1FC2, 0x1FC4),
+            (0x1FC6, 0x1FC7),
+            (0x207F, 0x207F),
+            (0x2099, 0x2099),
+            (0x2115, 0x2115),
+            (0x1CCE3, 0x1CCE3),
+        ],
+    ),
+    (
+        'o',
+        &[
+            (0x00BA, 0x00BA),
+            (0x00D2, 0x00D6),
+            (0x00D8, 0x00D8),
+            (0x00F2, 0x00F6),
+            (0x00F8, 0x00F8),
+            (0x014C, 0x0151),
+            (0x01A0, 0x01A1),
+            (0x01D1, 0x01D2),
+            (0x01EA, 0x01ED),
+            (0x020C, 0x020F),
+            (0x022A, 0x0231),
+            (0x0275, 0x0275),
+            (0x038C, 0x038C),
+            (0x039F, 0x039F),
+            (0x03BF, 0x03BF),
+            (0x03C3, 0x03C3),
+            (0x03CC, 0x03CC),
+            (0x041E, 0x041E),
+            (0x043E, 0x043E),
+            (0x04E6, 0x04EB),
+            (0x0555, 0x0555),
+            (0x0585, 0x0585),
+            (0x05E1, 0x05E1),
+            (0x0665, 0x0665),
+            (0x06F5, 0x06F5),
+            (0x0966, 0x0966),
+            (0x0AE6, 0x0AE6),
+            (0x0BE6, 0x0BE6),
+            (0x0D66, 0x0D66),
+            (0x0E50, 0x0E50),
+            (0x1D0F, 0x1D0F),
+            (0x1D3C, 0x1D3C),
+            (0x1D52, 0x1D52),
+            (0x1E4C, 0x1E53),
+            (0x1ECC, 0x1EE3),
+            (0x1F40, 0x1F45),
+            (0x1F48, 0x1F4D),
+            (0x1F78, 0x1F79),
+            (0x1FF8, 0x1FF9),
+            (0x2092, 0x2092),
+            (0x2134, 0x2134),
+            (0x3007, 0x3007),
+            (0x1CCE4, 0x1CCE4),
+        ],
+    ),
+    (
+        'p',
+        &[
+            (0x01A5, 0x01A5),
+            (0x03A1, 0x03A1),
+            (0x03C1, 0x03C1),
+            (0x03F1, 0x03F1),
+            (0x03F7, 0x03F8),
+            (0x0420, 0x0420),
+            (0x0440, 0x0440),
+            (0x13E2, 0x13E2),
+            (0x1D18, 0x1D18),
+            (0x1D3E, 0x1D3E),
+            (0x1D56, 0x1D56),
+            (0x1E54, 0x1E57),
+            (0x1FE4, 0x1FE5),
+            (0x1FEC, 0x1FEC),
+            (0x209A, 0x209A),
+            (0x2119, 0x2119),
+            (0x2374, 0x2374),
+            (0x1CCE5, 0x1CCE5),
+        ],
+    ),
+    (
+        'q',
+        &[
+            (0x02A0, 0x02A0),
+            (0x051A, 0x051B),
+            (0x0563, 0x0563),
+            (0x0566, 0x0566),
+            (0x211A, 0x211A),
+            (0xA7F4, 0xA7F4),
+            (0x107A5, 0x107A5),
+            (0x1CCE6, 0x1CCE6),
+        ],
+    ),
+    (
+        'r',
+        &[
+            (0x0154, 0x0159),
+            (0x0210, 0x0213),
+            (0x027C, 0x027D),
+            (0x0280, 0x0280),
+            (0x02B3, 0x02B3),
+            (0x0403, 0x0403),
+            (0x0413, 0x0413),
+            (0x0433, 0x0433),
+            (0x0453, 0x0453),
+            (0x13A1, 0x13A1),
+            (0x13D2, 0x13D2),
+            (0x1D26, 0x1D26),
+            (0x1D3F, 0x1D3F),
+            (0x1D63, 0x1D63),
+            (0x1E58, 0x1E5F),
+            (0x211B, 0x211D),
+            (0x1CCE7, 0x1CCE7),
+            (0x1F12C, 0x1F12C),
+        ],
+    ),
+    (
+        's',
+        &[
+            (0x015A, 0x0161),
+            (0x017F, 0x017F),
+            (0x01BD, 0x01BD),
+            (0x0218, 0x0219),
+            (0x0282, 0x0282),
+            (0x02E2, 0x02E2),
+            (0x0405, 0x0405),
+            (0x0455, 0x0455),
+            (0x054F, 0x054F),
+            (0x13D5, 0x13D5),
+            (0x13DA, 0x13DA),
+            (0x1E60, 0x1E69),
+            (0x1E9B, 0x1E9B),
+            (0x209B, 0x209B),
+            (0xA731, 0xA731),
+            (0x1CCE8, 0x1CCE8),
+        ],
+    ),
+    (
+        't',
+        &[
+            (0x0162, 0x0165),
+            (0x01AD, 0x01AD),
+            (0x021A, 0x021B),
+            (0x0288, 0x0288),
+            (0x03A4, 0x03A4),
+            (0x03C4, 0x03C4),
+            (0x0422, 0x0422),
+            (0x0442, 0x0442),
+            (0x04AC, 0x04AD),
+            (0x13A2, 0x13A2),
+            (0x1D1B, 0x1D1B),
+            (0x1D40, 0x1D40),
+            (0x1D57, 0x1D57),
+            (0x1E6A, 0x1E71),
+            (0x1E97, 0x1E97),
+            (0x209C, 0x209C),
+            (0x1CCE9, 0x1CCE9),
+        ],
+    ),
+    (
+        'u',
+        &[
+            (0x00B5, 0x00B5),
+            (0x00D9, 0x00DC),
+            (0x00F9, 0x00FC),
+            (0x0168, 0x0173),
+            (0x01AF, 0x01B0),
+            (0x01D3, 0x01DC),
+            (0x0214, 0x0217),
+            (0x0289, 0x0289),
+            (0x028B, 0x028B),
+            (0x03B0, 0x03B0),
+            (0x03BC, 0x03BC),
+            (0x03C5, 0x03C5),
+            (0x03CB, 0x03CB),
+            (0x03CD, 0x03CD),
+            (0x0426, 0x0426),
+            (0x0446, 0x0446),
+            (0x054D, 0x054D),
+            (0x057D, 0x057D),
+            (0x1200, 0x1200),
+            (0x1D1C, 0x1D1C),
+            (0x1D41, 0x1D41),
+            (0x1D58, 0x1D58),
+            (0x1D64, 0x1D64),
+            (0x1E72, 0x1E7B),
+            (0x1EE4, 0x1EF1),
+            (0x1F50, 0x1F57),
+            (0x1F7A, 0x1F7B),
+            (0x1FE0, 0x1FE3),
+            (0x1FE6, 0x1FE7),
+            (0x1CCEA, 0x1CCEA),
+        ],
+    ),
+    (
+        'v',
+        &[
+            (0x03BD, 0x03BD),
+            (0x0474, 0x0477),
+            (0x0667, 0x0667),
+            (0x13D9, 0x13D9),
+            (0x1D20, 0x1D20),
+            (0x1D5B, 0x1D5B),
+            (0x1D65, 0x1D65),
+            (0x1E7C, 0x1E7F),
+            (0x2164, 0x2164),
+            (0x2174, 0x2174),
+            (0x2228, 0x2228),
+            (0x22C1, 0x22C1),
+            (0x2C7D, 0x2C7D),
+            (0x1CCEB, 0x1CCEB),
+        ],
+    ),
+    (
+        'w',
+        &[
+            (0x0174, 0x0175),
+            (0x026F, 0x026F),
+            (0x02B7, 0x02B7),
+            (0x03C9, 0x03C9),
+            (0x03CE, 0x03CE),
+            (0x0428, 0x0428),
+            (0x0448, 0x0448),
+            (0x0460, 0x0461),
+            (0x051C, 0x051D),
+            (0x0561, 0x0561),
+            (0x13B3, 0x13B3),
+            (0x13D4, 0x13D4),
+            (0x1D21, 0x1D21),
+            (0x1D42, 0x1D42),
+            (0x1E80, 0x1E89),
+            (0x1E98, 0x1E98),
+            (0x1F60, 0x1F67),
+            (0x1F7C, 0x1F7D),
+            (0x1FA0, 0x1FA7),
+            (0x1FF2, 0x1FF4),
+            (0x1FF6, 0x1FF7),
+            (0x1CCEC, 0x1CCEC),
+        ],
+    ),
+    (
+        'x',
+        &[
+            (0x00D7, 0x00D7),
+            (0x02E3, 0x02E3),
+            (0x03A7, 0x03A7),
+            (0x03C7, 0x03C7),
+            (0x0425, 0x0425),
+            (0x0445, 0x0445),
+            (0x04B2, 0x04B3),
+            (0x166E, 0x166E),
+            (0x1E8A, 0x1E8D),
+            (0x2093, 0x2093),
+            (0x2169, 0x2169),
+            (0x2179, 0x2179),
+            (0x2573, 0x2573),
+            (0x1CCED, 0x1CCED),
+        ],
+    ),
+    (
+        'y',
+        &[
+            (0x00DD, 0x00DD),
+            (0x00FD, 0x00FD),
+            (0x00FF, 0x00FF),
+            (0x0176, 0x0178),
+            (0x01B4, 0x01B4),
+            (0x0232, 0x0233),
+            (0x0263, 0x0263),
+            (0x028F, 0x028F),
+            (0x02B8, 0x02B8),
+            (0x038E, 0x038E),
+            (0x03A5, 0x03A5),
+            (0x03AB, 0x03AB),
+            (0x03B3, 0x03B3),
+            (0x03D2, 0x03D4),
+            (0x040E, 0x040E),
+            (0x0423, 0x0423),
+            (0x0443, 0x0443),
+            (0x045E, 0x045E),
+            (0x04AE, 0x04B1),
+            (0x04EE, 0x04F3),
+            (0x13BD, 0x13BD),
+            (0x1E8E, 0x1E8F),
+            (0x1E99, 0x1E99),
+            (0x1EF2, 0x1EF9),
+            (0x1F59, 0x1F59),
+            (0x1F5B, 0x1F5B),
+            (0x1F5D, 0x1F5D),
+            (0x1F5F, 0x1F5F),
+            (0x1FE8, 0x1FEB),
+            (0x1CCEE, 0x1CCEE),
+        ],
+    ),
+    (
+        'z',
+        &[
+            (0x0179, 0x017E),
+            (0x01B6, 0x01B6),
+            (0x0225, 0x0225),
+            (0x0290, 0x0290),
+            (0x0396, 0x0396),
+            (0x03B6, 0x03B6),
+            (0x13C3, 0x13C3),
+            (0x1D22, 0x1D22),
+            (0x1DBB, 0x1DBB),
+            (0x1E90, 0x1E95),
+            (0x2124, 0x2124),
+            (0x2128, 0x2128),
+            (0x1CCEF, 0x1CCEF),
+        ],
+    ),
+];
+
+/// Returns `true` for characters that render as nothing: zero-width and
+/// formatting controls, bidi controls, variation selectors, soft hyphens,
+/// blank fillers and the Unicode TAG block.
+#[must_use]
+pub const fn is_invisible(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00AD
+            | 0x034F
+            | 0x061C
+            | 0x115F
+            | 0x1160
+            | 0x17B4
+            | 0x17B5
+            | 0x180B..=0x180F
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x2800
+            | 0x3164
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xFFA0
+            | 0xFFF9..=0xFFFB
+            | 0x1BCA0..=0x1BCA3
+            | 0xE0000..=0xE01EF
+    )
+}
+
+/// Returns `true` for combining diacritical marks that only decorate the
+/// preceding letter.
+#[must_use]
+pub const fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
+/// Folds one character to the lowercase ASCII character it resembles.
+///
+/// Returns `None` when the character has no visible contribution (invisible
+/// characters and combining marks). Characters without a known look-alike are
+/// returned unchanged; callers apply lowercasing.
+#[must_use]
+pub fn fold_lookalike(ch: char) -> Option<char> {
+    if ch.is_ascii() {
+        return Some(ch);
+    }
+    if is_invisible(ch) || is_combining_mark(ch) {
+        return None;
+    }
+    let cp = ch as u32;
+    let computed = match cp {
+        // Fullwidth ASCII.
+        0xFF01..=0xFF5E => char::from_u32(cp - 0xFEE0),
+        // Mathematical alphanumeric letters: 13 styles of `A-Za-z`.
+        0x1D400..=0x1D6A3 => ascii_letter((cp - 0x1D400) % 52),
+        0x1D7CE..=0x1D7FF => char::from_u32(0x30 + (cp - 0x1D7CE) % 10),
+        // Circled, squared and negative enclosed letters.
+        0x24B6..=0x24E9 => ascii_letter(cp - 0x24B6),
+        0x1F130..=0x1F149 => ascii_letter(cp - 0x1F130),
+        0x1F150..=0x1F169 => ascii_letter(cp - 0x1F150),
+        0x1F170..=0x1F189 => ascii_letter(cp - 0x1F170),
+        // Dashes, low lines, slashes, dots and quotes.
+        0x2010..=0x2015 | 0x2212 | 0x02D7 | 0xFE58 | 0xFE63 => Some('-'),
+        0x203F | 0x2040 | 0xFE33 | 0xFE34 | 0xFE4D..=0xFE4F => Some('_'),
+        0x2044 | 0x2215 | 0x29F8 => Some('/'),
+        0x2024 | 0x00B7 | 0x2219 | 0x22C5 => Some('.'),
+        0x2018 | 0x2019 | 0x02BC | 0x2032 => Some('\''),
+        0x2039 | 0x3008 | 0x27E8 | 0x2329 => Some('<'),
+        0x203A | 0x3009 | 0x27E9 | 0x232A => Some('>'),
+        _ => None,
+    };
+    if computed.is_some() {
+        return computed;
+    }
+    for (target, ranges) in LOOKALIKES {
+        if ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp)) {
+            return Some(*target);
+        }
+    }
+    Some(ch)
+}
+
+fn ascii_letter(index: u32) -> Option<char> {
+    let base = if index < 26 { 0x41 } else { 0x61 - 26 };
+    char::from_u32(base + index)
+}
+
+/// Collapses ASCII characters that share a glyph shape: `I`, `i`, `l`, `1` and
+/// `|` become `l`; `0` and `O` become `o`. Expects lowercase input.
+#[must_use]
+pub const fn fold_ascii_shape(ch: char) -> char {
+    match ch {
+        'i' | '1' | '|' => 'l',
+        '0' => 'o',
+        other => other,
+    }
+}
+
+/// Folds free text for cue matching: look-alikes to ASCII, invisible characters
+/// and combining marks removed, lowercase, whitespace runs collapsed to one
+/// space, and ASCII shape pairs (`I`/`l`/`1`, `0`/`O`) unified.
+#[must_use]
+pub fn fold_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_ws = false;
+    for ch in text.chars() {
+        let Some(folded) = fold_lookalike(ch) else {
+            continue;
+        };
+        if folded.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        prev_ws = false;
+        out.extend(folded.to_lowercase().map(fold_ascii_shape));
+    }
+    out
+}
+
+/// Skeleton of a tool name that ignores letter case and separators
+/// (`-`, `_`, `.`, space): `read-file`, `Read_File` and a
+/// spelling with Cyrillic U+0435 for `e` share one skeleton.
+#[must_use]
+pub fn case_skeleton(name: &str) -> String {
+    name_skeleton(name, |ch, out| out.extend(ch.to_lowercase()))
+}
+
+/// Skeleton of a tool name by printed glyph shape: capital `I`, lowercase `l`,
+/// `1` and `|` unify, as do `0`, `O` and `o`, so `read_fiIe`, `read_fi1e` and
+/// `read_file` share one skeleton while `fail` and `fall` stay distinct.
+#[must_use]
+pub fn glyph_skeleton(name: &str) -> String {
+    name_skeleton(name, |ch, out| match ch {
+        'I' | 'l' | '1' | '|' => out.push('l'),
+        '0' | 'O' | 'o' => out.push('o'),
+        other => out.extend(other.to_lowercase()),
+    })
+}
+
+fn name_skeleton(name: &str, mut push: impl FnMut(char, &mut String)) -> String {
+    let mut out = String::with_capacity(name.len());
+    for folded in name.chars().filter_map(fold_lookalike) {
+        if !matches!(folded, '-' | '_' | '.') && !folded.is_whitespace() {
+            push(folded, &mut out);
+        }
+    }
+    out
+}

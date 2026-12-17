@@ -1,0 +1,166 @@
+:root {
+  color-scheme: dark;
+  --ground: #101314;
+  --raised: #181c1e;
+  --line: #2b3235;
+  --text: #e4e8e6;
+  --muted: #99a3a1;
+  --accent: #8fc7d9;
+  --fail: #ff8b73;
+  --pass: #7fd6a0;
+  --open: #e6c36a;
+  --mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
+  --state: var(--muted);
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--text);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+.top, main, footer {
+  max-width: 1240px;
+  margin-inline: auto;
+  padding-inline: 24px;
+}
+
+.top { padding-top: 40px; }
+
+h1 {
+  margin: 0;
+  font-size: 2rem;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+}
+
+.top p, footer p { max-width: 68ch; color: var(--muted); }
+.top p { margin: 8px 0 28px; }
+footer p { margin: 32px 0 48px; font-size: 0.875rem; }
+
+button, select, textarea { font: inherit; color: inherit; }
+
+button, select {
+  min-height: 40px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  padding: 6px 14px;
+  cursor: pointer;
+}
+
+button:hover, select:hover { border-color: var(--muted); }
+
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.presets { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.presets button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--raised));
+}
+
+.summary { min-height: 3em; margin: 12px 0 16px; max-width: 80ch; }
+
+.editors {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+
+.editor label { display: block; margin-bottom: 6px; font-weight: 600; }
+.editor label span { font-weight: 400; color: var(--muted); }
+
+textarea {
+  display: block;
+  width: 100%;
+  height: 22rem;
+  resize: vertical;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  font: 13px/1.55 var(--mono);
+  tab-size: 2;
+}
+
+.hidden-chars { min-height: 1.5em; margin: 6px 0 0; font-size: 0.8125rem; color: var(--open); }
+
+.result { margin-top: 20px; }
+.result[data-state="pass"] { --state: var(--pass); }
+.result[data-state="fail"] { --state: var(--fail); }
+.result[data-state="error"] { --state: var(--open); }
+
+.verdict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 20px;
+  padding: 14px 18px;
+  border: 1px solid color-mix(in srgb, var(--state) 45%, var(--line));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--state) 9%, var(--ground));
+}
+
+.verdict p { margin: 0; }
+.status { font-size: 1.25rem; font-weight: 650; color: var(--state); }
+.counts { color: var(--muted); overflow-wrap: anywhere; }
+.policy { margin-left: auto; color: var(--muted); }
+.policy select { margin-left: 8px; color: var(--text); }
+
+.tabs { display: flex; gap: 4px; margin-top: 20px; border-bottom: 1px solid var(--line); }
+
+.tabs button {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+}
+
+.tabs button[aria-selected="true"] { border-bottom-color: var(--accent); color: var(--text); }
+
+[role="tabpanel"] { padding-top: 16px; }
+
+.finding { padding: 0 0 16px; margin: 0 0 16px; border-bottom: 1px solid var(--line); }
+.finding:last-child { border-bottom: 0; }
+.finding h2 { margin: 0; font-size: 1rem; line-height: 1.4; }
+.finding.high h2 span { color: var(--fail); }
+.finding.medium h2 span { color: var(--open); }
+.finding.info h2 span { color: var(--muted); }
+.finding code { font: 0.8125rem/1.5 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.finding p { margin: 4px 0 0; max-width: 90ch; overflow-wrap: anywhere; }
+
+.witness { margin-top: 10px; padding: 10px 14px; border-radius: 6px; background: var(--raised); }
+.witness strong { font-weight: 600; color: var(--accent); }
+.witness.undecided strong { color: var(--open); }
+.witness pre { margin: 6px 0 0; color: var(--text); }
+
+pre {
+  margin: 0;
+  font: 13px/1.55 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#panel-terminal pre, #panel-evidence pre {
+  max-height: 34rem;
+  overflow: auto;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+}
+
+.actions { display: flex; gap: 8px; margin-bottom: 10px; }
+
+@media (max-width: 760px) {
+  .top, main, footer { padding-inline: 16px; }
+  .top { padding-top: 28px; }
+  .editors { grid-template-columns: minmax(0, 1fr); }
+  textarea { height: 16rem; font-size: 16px; }
+  .policy { margin-left: 0; }
+}

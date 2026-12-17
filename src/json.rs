@@ -14,6 +14,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
+use crate::confusable::is_invisible;
 use crate::error::{Error, Result};
 
 /// Default maximum nesting depth for arrays and objects.
@@ -277,6 +278,33 @@ pub fn write_json_string(s: &str, out: &mut String) {
         }
     }
     out.push('"');
+}
+
+/// Returns `true` for characters that can hide or reorder displayed text: `DEL`,
+/// C1 controls, line and paragraph separators, bidi controls and every
+/// [`is_invisible`] character.
+#[must_use]
+pub const fn is_display_hazard(ch: char) -> bool {
+    matches!(ch as u32, 0x7F..=0x9F | 0x2028 | 0x2029) || is_invisible(ch)
+}
+
+/// Like [`write_json_string`], but also escapes every [`is_display_hazard`]
+/// character so a report cannot be visually reordered or hide text.
+///
+/// The result parses to the same string. Digests always use
+/// [`write_json_string`].
+pub fn write_json_string_visible(s: &str, out: &mut String) {
+    let mut plain = String::with_capacity(s.len() + 2);
+    write_json_string(s, &mut plain);
+    for ch in plain.chars() {
+        if is_display_hazard(ch) {
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        } else {
+            out.push(ch);
+        }
+    }
 }
 
 /// Parses a JSON document strictly with the default depth limit ([`MAX_JSON_DEPTH`]).

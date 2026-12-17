@@ -1,6 +1,6 @@
 # scopedrift
 
-Deterministic diff engine, verified widening-witness generator, live stdio equivocation probe, and rug-pull lockfile verifier for AI agent tool catalogs (MCP 2026-07-28, OpenAI, Anthropic, and TOML capability manifests).
+Deterministic diff engine, verified widening-witness generator, live equivocation probe (stdio and Streamable HTTP), and rug-pull lockfile verifier for AI agent tool catalogs (MCP 2026-07-28, OpenAI, Anthropic, and TOML capability manifests).
 
 ```console
 $ scopedrift diff examples/quick-demo/before.json examples/quick-demo/after.json --explain
@@ -35,17 +35,19 @@ $ echo $?
 1
 ```
 
-Every `witness (verified)` payload is self-checked against `scopedrift`'s internal fail-closed JSON Schema validator: proven rejected by `before` and accepted by `after`. Invisible Unicode TAG-block payloads (`U+E0001..U+E007F`) are decoded verbatim so reviewers can read the hidden instruction directly in terminal output.
+Every `witness (verified)` payload is self-checked against `scopedrift`'s internal JSON Schema validator: rejected by `before` and accepted by `after`. The validator implements an explicit allow-list of keywords; a schema that uses any other keyword where it matters gets `witness (undecided)`, never `verified`. Local `#/$defs/...` and `#/definitions/...` references are followed, so a widening hidden in a shared definition is reported at every parameter that uses it. Invisible Unicode TAG-block payloads (`U+E0001..U+E007F`) are decoded verbatim so reviewers can read the hidden instruction directly in terminal output, and look-alike letters (Cyrillic, Greek, fullwidth, accented and more) are folded before cue matching.
 
 - **Zero external dependencies** — hand-written strict RFC 8259 JSON parser, strict TOML parser, and pure-Rust FIPS-180-4 SHA-256.
 - **`#![forbid(unsafe_code)]`** across every module and test.
 - **Full MCP 2026-07-28 surface** — hashes and diffs `outputSchema`, `title`, `_meta`, `execution`, `icons`, `x-mcp-header`, `default`/`enum`/`examples`/`const` injection surfaces, and OpenAI `strict`; fails closed (exit `2`) on unpaginated `nextCursor` (including `""`) and duplicate JSON keys.
 
+To try it without installing anything, build the [browser lab](examples/wasm-lab/README.md): the same engine compiled to WebAssembly, with rug-pull presets and live editors.
+
 ---
 
-## Live stdio equivocation probe (`probe`)
+## Live equivocation probe (`probe`)
 
-Connect directly to an MCP stdio server, collect every `tools/list` page, and test whether the server advertises different tool schemas to different `clientInfo` identities or across repeated sessions:
+Connect directly to an MCP server, collect every `tools/list` page, and test whether the server advertises different tool schemas to different `clientInfo` identities or across repeated sessions:
 
 ```sh
 # Capture a complete paginated snapshot and pipe straight into a lockfile
@@ -53,9 +55,14 @@ scopedrift probe -- node server.js | scopedrift lock - -o scopedrift.lock
 
 # Catch a two-faced server serving clean tools to Cursor and poisoned tools to Claude Desktop
 scopedrift probe --as cursor@1.0 --as claude-desktop@1.0 --repeat 2 --explain -- node server.js
+
+# The same over plaintext Streamable HTTP (JSON or event-stream responses)
+scopedrift probe --url http://127.0.0.1:8080/mcp --repeat 2
 ```
 
-Exits `1` if any client identity or repeat returns a different catalog hash or server `instructions`, printing the exact structural diff.
+Exits `1` if any client identity or repeat returns a different catalog hash or server `instructions`, printing the exact structural diff. `--timeout-ms` bounds each capture; on Unix the stdio server and everything in its process group is killed when the capture ends.
+
+`--url` accepts `http://` only, because no TLS client is bundled. For an `https://` server, terminate TLS in a local tunnel such as `stunnel` or `socat` and probe its loopback address.
 
 ---
 
@@ -114,6 +121,8 @@ Use the included [`action.yml`](action.yml) or run `scopedrift git` directly. Al
       --evidence scopedrift-evidence.json
 ```
 
+`diff`, `verify`, `git`, `probe` and `audit-fleet` all take `--evidence <file>` and write the same eleven-key `thulite-evidence-v1` receipt, including on errors.
+
 See [docs/REFERENCE.md](docs/REFERENCE.md) for all CLI flags, supported formats, manifest capability lattice, finding-specific `path` waivers, SARIF 2.1.0 error envelopes, and `thulite-evidence-v1` schema details.
 
 ---
@@ -122,8 +131,10 @@ See [docs/REFERENCE.md](docs/REFERENCE.md) for all CLI flags, supported formats,
 
 1. **Declared contracts, not runtime enforcement.** `scopedrift` inspects tool schemas, annotations, and manifests; it cannot prove an MCP server obeys `readOnlyHint: true` at runtime.
 2. **Description checks and read/egress pairs are heuristics** (always tagged `"heuristic": true`). Use `--fail-on description` or `--fail-on any` with a signed/pinned lockfile when any unreviewed text edit must block CI.
-3. **Regex & format containment fails closed.** Unmodeled validation keywords (`pattern`, `format`, `$ref`, `not`) emit `SCHEMA_WIDENED` with `witness: undecided` rather than guessing.
-4. **Probe consistency covers only observed sessions.** `scopedrift probe` detects equivocation across the tested client identities and repetitions; a server can still fingerprint timing or environment.
+3. **Unmodeled schema keywords fail closed.** A change to `pattern`, `format`, `not`, `prefixItems`, `dependencies` or any other keyword outside the allow-list emits `SCHEMA_WIDENED` with `witness: undecided` rather than guessing. So do cyclic and external `$ref`s; nothing is ever fetched.
+4. **Look-alike folding is a curated table**, not the complete Unicode confusables set. A character it does not know can still slip past the cue and name checks.
+5. **Probe consistency covers only observed sessions.** `scopedrift probe` detects equivocation across the tested client identities and repetitions. A server can still recognize the probe and behave for it: by timing, by environment, by the shape of its `initialize` request (empty `capabilities`, canonical key order, HTTP header order), or by callbacks such as `roots/list` that the probe leaves unanswered (it answers only `ping`).
+6. **Receipts are unsigned.** `thulite-evidence-v1` output is reproducible, not authenticated. Sign it separately if you need to know who produced it.
 
 ## Building & verification
 
@@ -134,6 +145,7 @@ cargo test --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 sh scripts/check-zero-deps.sh
 sh scripts/leak-scan.sh
+sh examples/wasm-lab/build.sh && node examples/wasm-lab/verify.mjs   # needs the wasm32-wasip1 target
 ```
 
 ## License

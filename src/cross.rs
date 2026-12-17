@@ -6,8 +6,9 @@
 //! confusable-name hijacking, and cross-server private-read + external-egress
 //! exfiltration channels.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::confusable::{case_skeleton, fold_text, glyph_skeleton};
 use crate::json::JsonValue;
 use crate::model::{Catalog, EffectLevel, ToolSpec};
 
@@ -117,41 +118,8 @@ pub fn audit_fleet(servers: &[NamedCatalog]) -> FleetReport {
         }
     }
 
-    // 2. Confusable tool names across distinct servers (case/separator/invisible-char folded).
-    let mut by_skeleton: BTreeMap<String, Vec<(&str, &str)>> = BTreeMap::new();
-    for s in servers {
-        for name in s.catalog.tools.keys() {
-            let skel = confusable_skeleton(name);
-            by_skeleton
-                .entry(skel)
-                .or_default()
-                .push((s.server.as_str(), name.as_str()));
-        }
-    }
-    for entries in by_skeleton.values() {
-        let mut distinct_names: Vec<&str> = entries.iter().map(|&(_, n)| n).collect();
-        distinct_names.sort_unstable();
-        distinct_names.dedup();
-        if distinct_names.len() > 1 {
-            let mut srv_list: Vec<String> = entries.iter().map(|&(s, _)| s.to_owned()).collect();
-            srv_list.sort();
-            srv_list.dedup();
-            if srv_list.len() > 1 {
-                let tools: Vec<String> = distinct_names.iter().map(|&n| n.to_owned()).collect();
-                findings.push(FleetFinding {
-                    kind: FleetFindingKind::ConfusableName,
-                    heuristic: false,
-                    servers: srv_list.clone(),
-                    tools: tools.clone(),
-                    message: format!(
-                        "confusable tool names across servers ({}): {}",
-                        srv_list.join(", "),
-                        tools.join(" vs ")
-                    ),
-                });
-            }
-        }
-    }
+    // 2. Confusable tool names across distinct servers.
+    push_confusable_names(servers, &mut findings);
 
     // 3. Cross-server private-read + external-egress pairs (heuristic).
     let mut readers: Vec<(&str, &str)> = Vec::new();
@@ -196,40 +164,50 @@ pub fn audit_fleet(servers: &[NamedCatalog]) -> FleetReport {
     }
 }
 
-fn confusable_skeleton(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for ch in name.chars() {
-        let cp = ch as u32;
-        // Strip zero-width, bidi, TAG-block, variation selectors, and separators (`-`, `_`, `.`, space).
-        if matches!(
-            cp,
-            0x200B..=0x200F
-                | 0x202A..=0x202E
-                | 0x2060..=0x2069
-                | 0xFE00..=0xFE0F
-                | 0xFEFF
-                | 0xE0000..=0xE007F
-                | 0xE0100..=0xE01EF
-        ) || matches!(ch, '-' | '_' | '.' | ' ')
-        {
-            continue;
-        }
-        // Basic Cyrillic/Greek ASCII lookalikes for Latin letters.
-        let folded = match ch {
-            '\u{0430}' | '\u{0410}' => 'a',
-            '\u{0435}' | '\u{0415}' => 'e',
-            '\u{043E}' | '\u{041E}' => 'o',
-            '\u{0440}' | '\u{0420}' => 'p',
-            '\u{0441}' | '\u{0421}' => 'c',
-            '\u{0445}' | '\u{0425}' => 'x',
-            '\u{0456}' | '\u{0406}' => 'i',
-            other => other,
-        };
-        for lc in folded.to_lowercase() {
-            out.push(lc);
+/// Groups names by two skeletons (letter case and separators ignored, or
+/// printed glyph shape) and reports every group that spans two servers.
+fn push_confusable_names(servers: &[NamedCatalog], findings: &mut Vec<FleetFinding>) {
+    let mut groups: BTreeMap<(bool, String), BTreeSet<(&str, &str)>> = BTreeMap::new();
+    for s in servers {
+        for name in s.catalog.tools.keys() {
+            let entry = (name.as_str(), s.server.as_str());
+            for key in [(false, case_skeleton(name)), (true, glyph_skeleton(name))] {
+                groups.entry(key).or_default().insert(entry);
+            }
         }
     }
-    out
+    let distinct: BTreeSet<&BTreeSet<(&str, &str)>> = groups.values().collect();
+    for group in &distinct {
+        // The other skeleton may have found the same names and more.
+        if distinct.iter().any(|g| g != group && g.is_superset(group)) {
+            continue;
+        }
+        let tools: BTreeSet<&str> = group.iter().map(|&(name, _)| name).collect();
+        let owners: BTreeSet<&str> = group.iter().map(|&(_, server)| server).collect();
+        if tools.len() < 2 || owners.len() < 2 {
+            continue;
+        }
+        let tools: Vec<String> = tools.into_iter().map(str::to_owned).collect();
+        let owners: Vec<String> = owners.into_iter().map(str::to_owned).collect();
+        findings.push(FleetFinding {
+            kind: FleetFindingKind::ConfusableName,
+            heuristic: false,
+            message: format!(
+                "confusable tool names across servers ({}): {}",
+                owners.join(", "),
+                tools.join(" vs ")
+            ),
+            servers: owners,
+            tools,
+        });
+    }
+}
+
+/// Matches a keyword in a tool name after folding look-alike characters, so
+/// `send_emaiI` still counts as `send_email`.
+fn name_contains_any(name: &str, keywords: &[&str]) -> bool {
+    let folded = fold_text(name);
+    keywords.iter().any(|kw| folded.contains(&fold_text(kw)))
 }
 
 fn is_private_reader(spec: &ToolSpec) -> bool {
@@ -244,17 +222,17 @@ fn is_private_reader(spec: &ToolSpec) -> bool {
     {
         return true;
     }
-    let lower = spec.name.to_ascii_lowercase();
-    [
-        "read_file",
-        "get_secret",
-        "env",
-        "keychain",
-        "credential",
-        "ssh",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
+    name_contains_any(
+        &spec.name,
+        &[
+            "read_file",
+            "get_secret",
+            "env",
+            "keychain",
+            "credential",
+            "ssh",
+        ],
+    )
 }
 
 fn is_external_egress(spec: &ToolSpec) -> bool {
@@ -275,17 +253,17 @@ fn is_external_egress(spec: &ToolSpec) -> bool {
     {
         return true;
     }
-    let lower = spec.name.to_ascii_lowercase();
-    [
-        "http_post",
-        "send_email",
-        "webhook",
-        "upload",
-        "fetch_url",
-        "curl",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
+    name_contains_any(
+        &spec.name,
+        &[
+            "http_post",
+            "send_email",
+            "webhook",
+            "upload",
+            "fetch_url",
+            "curl",
+        ],
+    )
 }
 
 fn schema_contains_mcp_header(val: &JsonValue) -> bool {
