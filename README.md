@@ -1,6 +1,6 @@
 # scopedrift
 
-Deterministic diff engine, verified widening-witness generator, live equivocation probe (stdio and Streamable HTTP), and rug-pull lockfile verifier for AI agent tool catalogs (MCP 2026-07-28, OpenAI, Anthropic, and TOML capability manifests).
+Deterministic diff engine, verified widening-witness generator, live equivocation probe (stdio and Streamable HTTP), and rug-pull lockfile verifier for AI agent tool catalogs (MCP 2026-07-28, OpenAI, Anthropic, A2A Agent Cards, and TOML capability manifests).
 
 ```console
 $ scopedrift diff examples/quick-demo/before.json examples/quick-demo/after.json --explain
@@ -42,6 +42,27 @@ Every `witness (verified)` payload is self-checked against `scopedrift`'s intern
 - **Full MCP 2026-07-28 surface** — hashes and diffs `outputSchema`, `title`, `_meta`, `execution`, `icons`, `x-mcp-header`, `default`/`enum`/`examples`/`const` injection surfaces, and OpenAI `strict`; fails closed (exit `2`) on unpaginated `nextCursor` (including `""`) and duplicate JSON keys.
 
 To try it without installing anything, build the [browser lab](examples/wasm-lab/README.md): the same engine compiled to WebAssembly, with rug-pull presets and live editors.
+
+---
+
+## Delegated catalogs and A2A Agent Cards
+
+Check a proposed child catalog against the authority declared by its parent.
+
+```sh
+scopedrift check-attenuation parent.json child.json --explain --evidence delegation.json
+```
+
+An unchanged catalog, removed tools or skills, and tighter limits pass. Added authority, potential schema widening, and newly detected suspicious instructions exit `1`. The check accepts no waivers. A verified witness gives an input the parent rejects and the child accepts. For example, removing the integer branch from `oneOf` over numbers and integers makes `0` legal because it now matches exactly once.
+
+For A2A, save the JSON from `/.well-known/agent.json` locally. The engine detects the card automatically or accepts `--format a2a`.
+
+```sh
+scopedrift lock agent.json -o agent.lock
+scopedrift verify current.json --lock agent.lock --sarif card.sarif --evidence card.json
+```
+
+A changed endpoint, weaker authentication, enabled capabilities, added skills or broader media modes can each trip the gate. Text checks include skill tags and examples. The lockfile stores the card fields, so keep credentials out of snapshots you share.
 
 ---
 
@@ -121,7 +142,7 @@ Use the included [`action.yml`](action.yml) or run `scopedrift git` directly. Al
       --evidence scopedrift-evidence.json
 ```
 
-`diff`, `verify`, `git`, `probe` and `audit-fleet` all take `--evidence <file>` and write the same eleven-key `thulite-evidence-v1` receipt, including on errors.
+`diff`, `check-attenuation`, `verify`, `git`, `probe` and `audit-fleet` all take `--evidence <file>` and write the same eleven-key `thulite-evidence-v1` receipt, including on errors.
 
 See [docs/REFERENCE.md](docs/REFERENCE.md) for all CLI flags, supported formats, manifest capability lattice, finding-specific `path` waivers, SARIF 2.1.0 error envelopes, and `thulite-evidence-v1` schema details.
 

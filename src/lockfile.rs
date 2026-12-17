@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 
 use crate::diff::{DiffReport, diff_catalogs};
 use crate::error::{Error, Result};
+use crate::json::{JsonValue, parse_json};
 use crate::model::{Catalog, InputFormat, ToolSpec, compute_catalog_digest};
 use crate::sha256::is_valid_sha256_hex;
 use crate::toml::{TomlTable, TomlValue, format_toml_basic_string, parse_toml};
@@ -31,11 +32,19 @@ pub struct Lockfile {
     pub source_format: InputFormat,
     /// Canonical SHA-256 digest of the entire catalog.
     pub catalog_sha256: String,
+    /// Canonical A2A header, bound to the skill digests by `catalog_sha256`.
+    pub agent_card: Option<JsonValue>,
     /// Pinned tools keyed by unique name in sorted order.
     pub tools: BTreeMap<String, LockedTool>,
 }
 
-const ALLOWED_LOCK_TOP_KEYS: [&str; 4] = ["format", "source_format", "catalog_sha256", "tool"];
+const ALLOWED_LOCK_TOP_KEYS: [&str; 5] = [
+    "format",
+    "source_format",
+    "catalog_sha256",
+    "agent_card",
+    "tool",
+];
 const ALLOWED_LOCK_TOOL_KEYS: [&str; 3] = ["name", "sha256", "canonical"];
 
 impl Lockfile {
@@ -55,6 +64,7 @@ impl Lockfile {
         }
         Self {
             source_format: catalog.format,
+            agent_card: catalog.agent_card.clone(),
             catalog_sha256: catalog.catalog_sha256_hex(),
             tools,
         }
@@ -80,6 +90,13 @@ impl Lockfile {
             "catalog_sha256 = {}",
             format_toml_basic_string(&self.catalog_sha256)
         );
+        if let Some(card) = &self.agent_card {
+            let _ = writeln!(
+                out,
+                "agent_card = {}",
+                format_toml_basic_string(&card.to_canonical_json())
+            );
+        }
         for locked in self.tools.values() {
             let canonical_json = locked.spec.to_canonical_json();
             out.push('\n');
@@ -128,6 +145,20 @@ impl Lockfile {
             ))
         })?;
 
+        let agent_card = match (source_format, root.get("agent_card")) {
+            (InputFormat::A2a, Some(TomlValue::String(raw))) => {
+                let card = parse_json(raw)
+                    .and_then(crate::a2a::header)
+                    .map_err(|err| Error::Lockfile(format!("invalid A2A header: {err}")))?;
+                Some(card)
+            }
+            (InputFormat::A2a, _) | (_, Some(_)) => {
+                return Err(Error::Lockfile(String::from(
+                    "agent_card missing or inconsistent with source_format",
+                )));
+            }
+            (_, None) => None,
+        };
         let catalog_sha256 = required_lock_str(&root, "catalog_sha256")?;
         if !is_valid_sha256_hex(catalog_sha256) {
             return Err(Error::Lockfile(format!(
@@ -149,6 +180,9 @@ impl Lockfile {
                     )));
                 };
                 let locked = parse_locked_tool(table, idx)?;
+                if source_format == InputFormat::A2a {
+                    crate::a2a::validate_locked_skill(&locked.spec)?;
+                }
                 if tools.contains_key(&locked.name) {
                     return Err(Error::Lockfile(format!(
                         "duplicate tool `{}` in lockfile",
@@ -165,6 +199,7 @@ impl Lockfile {
                 .iter()
                 .map(|(name, locked)| (name.as_str(), locked.sha256.as_str())),
         );
+        let recomputed_catalog = crate::a2a::bind_card(agent_card.as_ref(), recomputed_catalog);
         if recomputed_catalog != catalog_sha256 {
             return Err(Error::Lockfile(format!(
                 "lockfile integrity check failed: `catalog_sha256` mismatch (recorded {catalog_sha256}, computed {recomputed_catalog})"
@@ -173,6 +208,7 @@ impl Lockfile {
 
         Ok(Self {
             source_format,
+            agent_card,
             catalog_sha256: catalog_sha256.to_owned(),
             tools,
         })
@@ -188,6 +224,7 @@ impl Lockfile {
             .collect();
         Catalog {
             format: self.source_format,
+            agent_card: self.agent_card.clone(),
             tools,
         }
     }

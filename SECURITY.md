@@ -12,7 +12,7 @@ Only the latest release gets fixes.
 ## Threat model and boundaries
 
 - **Untrusted snapshots and descriptions.** `scopedrift` is designed to parse
-  untrusted MCP `tools/list` JSON, OpenAI/Anthropic tool schemas, and TOML
+  untrusted MCP `tools/list` JSON, A2A Agent Cards, OpenAI/Anthropic schemas and TOML
   capability manifests without executing code or overflowing the stack.
   - The JSON parser enforces a strict nesting depth limit, rejects duplicate
     object keys (after Unicode unescaping), rejects invalid UTF-16 surrogates,
@@ -26,8 +26,10 @@ Only the latest release gets fixes.
     are never fetched.
 - **Lockfile integrity (`SCOPEDRIFT-LOCK-1`) and optional authenticity.**
   `verify` recomputes every per-tool canonical SHA-256 digest and the
-  whole-catalog digest from the embedded canonical tool specs; this detects
-  file corruption and inconsistent edits and fails closed with exit code 2.
+  whole-catalog digest from the canonical specs and any A2A card header.
+  Inconsistent edits fail closed with exit code 2. The lockfile preserves
+  card fields including legacy authentication data. Keep credentials out of
+  shared snapshots and locks.
   Because an unpinned lockfile can be rewritten consistently by an attacker
   who controls the same filesystem or PR branch, cryptographic authenticity
   requires pinning the lockfile hash out of band (`--expect-lock-sha256 HEX`)

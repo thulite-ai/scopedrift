@@ -91,7 +91,7 @@ pub struct Evidence {
 }
 
 impl Evidence {
-    /// Receipt for a finished `diff`, `verify` or `git` comparison.
+    /// Receipt for a finished `diff`, `check-attenuation`, `verify` or `git` comparison.
     #[must_use]
     pub fn for_diff(command: &str, report: &DiffReport, fail_on: FailOn) -> Self {
         let summary = report.summary();
@@ -121,6 +121,11 @@ impl Evidence {
             ));
         }
 
+        if command == "check-attenuation" {
+            claims.push(String::from(
+                "compared the child's declared capabilities against the parent without waivers",
+            ));
+        }
         let side = |format: &str, digest: &str, tools: usize| {
             object(vec![
                 ("catalog_sha256", text(digest)),
@@ -140,7 +145,7 @@ impl Evidence {
             exit_code: u8::from(violations != 0),
             subjects: Vec::new(),
             claims,
-            non_claims: SCOPEDRIFT_NON_CLAIMS.to_vec(),
+            non_claims: comparison_non_claims(command),
             details: vec![
                 (
                     "before",
@@ -334,7 +339,7 @@ impl Evidence {
             non_claims: if command == "probe" {
                 probe_non_claims()
             } else {
-                SCOPEDRIFT_NON_CLAIMS.to_vec()
+                comparison_non_claims(command)
             },
             details: vec![("error", text(error_message))],
         }
@@ -408,6 +413,17 @@ impl Evidence {
         out.push_str("\n}\n");
         out
     }
+}
+
+fn comparison_non_claims(command: &str) -> Vec<&'static str> {
+    let mut limits = SCOPEDRIFT_NON_CLAIMS.to_vec();
+    if command == "check-attenuation" {
+        limits.extend([
+            "structural_comparison_does_not_prove_general_json_schema_containment",
+            "does_not_authenticate_the_delegation_or_enforce_it_at_runtime",
+        ]);
+    }
+    limits
 }
 
 fn probe_non_claims() -> Vec<&'static str> {

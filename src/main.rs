@@ -54,7 +54,7 @@ fn run(args: &[String]) -> Result<u8> {
     let Some(first) = args.first() else {
         print_usage(&mut io::stderr())?;
         return Err(Error::Usage(String::from(
-            "missing subcommand (expected `diff`, `lock`, `verify`, `git`, `probe`, or `audit-fleet`)",
+            "missing subcommand (expected `diff`, `check-attenuation`, `lock`, `verify`, `git`, `probe`, or `audit-fleet`)",
         )));
     };
 
@@ -67,14 +67,14 @@ fn run(args: &[String]) -> Result<u8> {
             writeln!(io::stdout(), "scopedrift {VERSION}")?;
             Ok(EXIT_CLEAN)
         }
-        "diff" => run_diff(args.get(1..).unwrap_or(&[])),
+        "diff" | "check-attenuation" => run_comparison(first, args.get(1..).unwrap_or(&[])),
         "lock" => run_lock(args.get(1..).unwrap_or(&[])),
         "verify" => run_verify(args.get(1..).unwrap_or(&[])),
         "git" => run_git(args.get(1..).unwrap_or(&[])),
         "probe" => run_probe(args.get(1..).unwrap_or(&[])),
         "audit-fleet" => run_audit_fleet(args.get(1..).unwrap_or(&[])),
         other => Err(Error::Usage(format!(
-            "unknown subcommand `{other}` (expected `diff`, `lock`, `verify`, `git`, `probe`, or `audit-fleet`)"
+            "unknown subcommand `{other}` (expected `diff`, `check-attenuation`, `lock`, `verify`, `git`, `probe`, or `audit-fleet`)"
         ))),
     }
 }
@@ -120,7 +120,8 @@ fn with_error_sinks(
     })
 }
 
-fn run_diff(args: &[String]) -> Result<u8> {
+fn run_comparison(command: &str, args: &[String]) -> Result<u8> {
+    let attenuation = command == "check-attenuation";
     let mut format = FormatSelection::Auto;
     let mut fail_on = FailOn::Widening;
     let mut waivers_path: Option<PathBuf> = None;
@@ -130,7 +131,7 @@ fn run_diff(args: &[String]) -> Result<u8> {
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         if arg == "-h" || arg == "--help" {
-            print_diff_usage(&mut io::stdout())?;
+            print_comparison_usage(&mut io::stdout(), attenuation)?;
             return Ok(EXIT_CLEAN);
         } else if arg == "--json" {
             sinks.json_output = true;
@@ -141,10 +142,10 @@ fn run_diff(args: &[String]) -> Result<u8> {
         } else if let Some((val, step)) = take_option(args, i, "--format")? {
             format = parse_format_arg(val)?;
             i += step;
-        } else if let Some((val, step)) = take_option(args, i, "--fail-on")? {
+        } else if !attenuation && let Some((val, step)) = take_option(args, i, "--fail-on")? {
             fail_on = parse_fail_on_arg(val)?;
             i += step;
-        } else if let Some((val, step)) = take_option(args, i, "--waivers")? {
+        } else if !attenuation && let Some((val, step)) = take_option(args, i, "--waivers")? {
             waivers_path = Some(PathBuf::from(val));
             i += step;
         } else if let Some((val, step)) = take_option(args, i, "--sarif")? {
@@ -159,38 +160,45 @@ fn run_diff(args: &[String]) -> Result<u8> {
             }
             break;
         } else if arg.starts_with('-') && arg != "-" {
-            return Err(Error::Usage(format!("unknown option `{arg}` for `diff`")));
+            return Err(Error::Usage(format!(
+                "unknown option `{arg}` for `{command}`"
+            )));
         } else {
             positionals.push(arg.clone());
             i += 1;
         }
     }
 
-    if positionals.len() != 2 {
-        return Err(Error::Usage(String::from(
-            "`diff` requires exactly two positional arguments: <before> <after>",
-        )));
-    }
-    let Some(before_arg) = positionals.first() else {
-        return Err(Error::Usage(String::from("missing <before> path")));
+    let (left, right) = if attenuation {
+        ("parent", "child")
+    } else {
+        ("before", "after")
     };
-    let Some(after_arg) = positionals.get(1) else {
-        return Err(Error::Usage(String::from("missing <after> path")));
-    };
-    if before_arg == "-" && after_arg == "-" {
-        return Err(Error::Usage(String::from(
-            "cannot read both <before> and <after> from stdin `-`",
-        )));
-    }
-
-    with_error_sinks("diff", &sinks, |subjects| {
-        let before_text = read_input("before_catalog", before_arg, subjects)?;
-        let after_text = read_input("after_catalog", after_arg, subjects)?;
+    with_error_sinks(command, &sinks, |subjects| {
+        let [before_arg, after_arg] = positionals.as_slice() else {
+            return Err(Error::Usage(format!(
+                "`{command}` requires exactly two positional arguments: <{left}> <{right}>"
+            )));
+        };
+        if before_arg == "-" && after_arg == "-" {
+            return Err(Error::Usage(format!(
+                "cannot read both <{left}> and <{right}> from stdin `-`"
+            )));
+        }
+        let before_text = read_input(&format!("{left}_catalog"), before_arg, subjects)?;
+        let after_text = read_input(&format!("{right}_catalog"), after_arg, subjects)?;
 
         let before_cat = parse_catalog(&before_text, format)?;
         let after_cat = parse_catalog(&after_text, format)?;
         let mut report = diff_catalogs(&before_cat, &after_cat);
 
+        // A definite violation still fails. Never pass an incomplete comparison.
+        if attenuation && !report.has_violation(fail_on) && !report.unresolved_refs.is_empty() {
+            return Err(Error::Schema(format!(
+                "cannot establish attenuation: {}",
+                report.unresolved_refs.join(", ")
+            )));
+        }
         if let Some(path) = &waivers_path {
             let waiver_text = read_file("waivers", path, subjects)?;
             let waivers = parse_waivers(&waiver_text)?;
@@ -203,8 +211,8 @@ fn run_diff(args: &[String]) -> Result<u8> {
             Some(after_arg.as_str())
         };
         let evidence =
-            Evidence::for_diff("diff", &report, fail_on).with_subjects(std::mem::take(subjects));
-        emit_diff_report("diff", &report, fail_on, &sinks, uri, &evidence)
+            Evidence::for_diff(command, &report, fail_on).with_subjects(subjects.iter().cloned());
+        emit_diff_report(command, &report, fail_on, &sinks, uri, &evidence)
     })
 }
 
@@ -862,7 +870,7 @@ fn take_short_or_long_option<'a>(
 fn parse_format_arg(val: &str) -> Result<FormatSelection> {
     FormatSelection::parse_name(val).ok_or_else(|| {
         Error::Usage(format!(
-            "invalid `--format` value `{val}` (expected auto|mcp|openai|anthropic|manifest)"
+            "invalid `--format` value `{val}` (expected auto|mcp|openai|anthropic|manifest|a2a)"
         ))
     })
 }
@@ -881,6 +889,7 @@ fn print_usage(w: &mut dyn io::Write) -> io::Result<()> {
         "scopedrift {VERSION} - Deterministic diff engine & lockfile verifier for AI agent tool catalogs\n\n\
          USAGE:\n\
          \x20 scopedrift diff <before> <after> [--format <fmt>] [--fail-on <policy>] [--waivers <file>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
+         \x20 scopedrift check-attenuation <parent> <child> [--format <fmt>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
          \x20 scopedrift lock <input> [-o|--output <file>] [--format <fmt>] [--sign-key <key>] [--namespace <ns>] [--json]\n\
          \x20 scopedrift verify <input> --lock <file> [--expect-lock-sha256 <hex>] [--sig <file> --allowed-signers <file> --principal <id>] [--waivers <file>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
          \x20 scopedrift git <base>..<head> --path <file> [--repo <dir>] [--waivers-from-base <file>|--waivers <file>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
@@ -893,11 +902,17 @@ fn print_usage(w: &mut dyn io::Write) -> io::Result<()> {
     )
 }
 
-fn print_diff_usage(w: &mut dyn io::Write) -> io::Result<()> {
+fn print_comparison_usage(w: &mut dyn io::Write, attenuation: bool) -> io::Result<()> {
+    if attenuation {
+        return writeln!(
+            w,
+            "USAGE:\n  scopedrift check-attenuation <parent> <child> [--format auto|mcp|openai|anthropic|manifest|a2a] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\nFails on added authority, schema widening or suspicious text. Pass `-` for either catalog to read from stdin."
+        );
+    }
     writeln!(
         w,
         "USAGE:\n\
-         \x20 scopedrift diff <before> <after> [--format auto|mcp|openai|anthropic|manifest] [--fail-on widening|description|any] [--waivers <file.toml>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\n\
+         \x20 scopedrift diff <before> <after> [--format auto|mcp|openai|anthropic|manifest|a2a] [--fail-on widening|description|any] [--waivers <file.toml>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\n\
          Pass `-` for either <before> or <after> to read from stdin."
     )
 }
@@ -906,7 +921,7 @@ fn print_lock_usage(w: &mut dyn io::Write) -> io::Result<()> {
     writeln!(
         w,
         "USAGE:\n\
-         \x20 scopedrift lock <input> [-o|--output <file>] [--format auto|mcp|openai|anthropic|manifest] [--sign-key <keyfile>] [--namespace <ns>] [--json]\n\n\
+         \x20 scopedrift lock <input> [-o|--output <file>] [--format auto|mcp|openai|anthropic|manifest|a2a] [--sign-key <keyfile>] [--namespace <ns>] [--json]\n\n\
          Generates a canonical SCOPEDRIFT-LOCK-1 lockfile and optionally signs it via `ssh-keygen -Y sign`."
     )
 }
@@ -940,7 +955,7 @@ fn print_fleet_usage(w: &mut dyn io::Write) -> io::Result<()> {
     writeln!(
         w,
         "USAGE:\n\
-         \x20 scopedrift audit-fleet [--format auto|mcp|openai|anthropic|manifest] [--evidence <file>] [--json] <[label=]file1> <[label=]file2> [...]\n\n\
+         \x20 scopedrift audit-fleet [--format auto|mcp|openai|anthropic|manifest|a2a] [--evidence <file>] [--json] <[label=]file1> <[label=]file2> [...]\n\n\
          Audits multiple server catalogs for cross-server tool shadowing, confusable names, and private-read + external-egress pairs."
     )
 }

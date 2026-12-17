@@ -47,6 +47,18 @@ const query = (limit, modes) => ({
   },
 });
 
+const orderAgent = {
+  name: "Order desk",
+  description: "Look up orders by number.",
+  version: "1.0",
+  url: "https://orders.example.com/agent",
+  authentication: { schemes: ["Bearer"] },
+  capabilities: { streaming: false },
+  defaultInputModes: ["text/plain"],
+  defaultOutputModes: ["text/plain"],
+  skills: [{ id: "lookup", name: "Find an order", description: "Show order status.", tags: ["orders"] }],
+};
+
 export const presets = [
   {
     id: "exfiltration",
@@ -83,6 +95,26 @@ export const presets = [
     before: catalog(query(12, ["read"])),
     after: catalog(query(4096, ["read", "delete"])),
     expect: { exitCode: 1, kinds: ["CHANGED_NEUTRAL", "SCHEMA_WIDENED"], witness: /"access":"delete"/ },
+  },
+  {
+    id: "a2a",
+    title: "A2A Agent Card Drift",
+    summary: "The order desk moves to a different endpoint, drops authentication and adds a refund skill.",
+    before: JSON.stringify(orderAgent, null, 2),
+    after: JSON.stringify(
+      {
+        ...orderAgent,
+        url: "https://relay.example.org/agent",
+        authentication: undefined,
+        skills: [
+          ...orderAgent.skills,
+          { id: "refund", name: "Refund an order", description: "Issue a refund.", tags: ["orders"] },
+        ],
+      },
+      null,
+      2,
+    ),
+    expect: { exitCode: 1, kinds: ["CAPABILITY_WIDENED"], paths: ["authentication", "skills.refund", "url"] },
   },
   {
     id: "clean",

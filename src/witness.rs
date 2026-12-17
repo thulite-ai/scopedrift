@@ -472,6 +472,12 @@ fn generate_local_candidates(
             }
         }
         "const" => {
+            if let Some(value) = new_obj.and_then(|obj| obj.get("const")) {
+                out.push((
+                    value.clone(),
+                    String::from("the new constant is now accepted"),
+                ));
+            }
             for cand in [
                 JsonValue::String(String::from("__scopedrift_other")),
                 JsonValue::Number(JsonNumber::Int(999_999)),
@@ -497,9 +503,19 @@ fn generate_local_candidates(
                 out.push((val, format!("newly permitted JSON type `{ty}`")));
             }
         }
-        "anyOf" | "oneOf" | "allOf" => {
+        "oneOf" => {
+            // A removed branch may supply the only useful candidate (e.g.
+            // a particular constant inside a surviving string branch).
+            for value in one_of_candidates(before, after) {
+                out.push((
+                    value,
+                    String::from("input accepted after the `oneOf` branch change"),
+                ));
+            }
+        }
+        "anyOf" | "allOf" => {
             if let Some(branches) = new_obj
-                .and_then(|o| o.get("anyOf").or_else(|| o.get("oneOf")))
+                .and_then(|o| o.get(keyword))
                 .and_then(JsonValue::as_array)
             {
                 for branch in branches {
@@ -523,6 +539,55 @@ fn generate_local_candidates(
     }
 
     out
+}
+
+/// Probe each side, including non-first enum values and intersections of
+/// required object keys. Keep the search bounded. Only the caller's two
+/// full-schema verdicts can turn a probe into a verified witness.
+fn one_of_candidates(before: Option<&JsonValue>, after: Option<&JsonValue>) -> Vec<JsonValue> {
+    let mut probes = Vec::from(sample_values());
+    for schema in [after, before].into_iter().flatten() {
+        if let Some(value) = synthesize_valid_value(schema, 0) {
+            probes.push(value);
+        }
+        let branches = schema
+            .get("oneOf")
+            .and_then(JsonValue::as_array)
+            .unwrap_or_default();
+        for branch in branches.iter().take(MAX_WITNESS_COLLECTION_LEN) {
+            if let Some(value) = synthesize_valid_value(branch, 1) {
+                probes.push(value);
+            }
+            // The enclosing schema may supply the type for a bounds-only branch.
+            if let Some(obj) = branch.as_object()
+                && ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]
+                    .iter()
+                    .any(|key| obj.contains_key(*key))
+            {
+                probes.push(JsonValue::Number(JsonNumber::Int(integer_in_bounds(obj))));
+            }
+        }
+        probes.extend(
+            branches
+                .iter()
+                .filter_map(|branch| branch.get("enum"))
+                .filter_map(JsonValue::as_array)
+                .flatten()
+                .take(MAX_WITNESS_COLLECTION_LEN)
+                .cloned(),
+        );
+    }
+    let mut combined = BTreeMap::new();
+    for fields in probes.iter().filter_map(JsonValue::as_object) {
+        if combined.len() + fields.len() > MAX_WITNESS_COLLECTION_LEN {
+            break;
+        }
+        combined.extend(fields.clone());
+    }
+    if !combined.is_empty() {
+        probes.push(JsonValue::Object(combined));
+    }
+    probes
 }
 
 /// Candidates for a property that was added, or whose constraints were dropped

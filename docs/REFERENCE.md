@@ -6,6 +6,7 @@ Complete CLI options, supported catalog formats, manifest capability lattice, lo
 
 ```text
 scopedrift diff <before> <after> [--format <fmt>] [--fail-on <widening|description|any>] [--waivers <file.toml>] [--explain] [--sarif <file>] [--evidence <file>] [--json]
+scopedrift check-attenuation <parent> <child> [--format <fmt>] [--explain] [--sarif <file>] [--evidence <file>] [--json]
 scopedrift lock <input> [-o|--output <file>] [--format <fmt>] [--sign-key <privkey>] [--namespace <ns>] [--json]
 scopedrift verify <input> --lock <file> [--format <fmt>] [--fail-on <widening|description|any>] [--expect-lock-sha256 <hex>] [--sig <file.sig> --allowed-signers <file> --principal <id> [--namespace <ns>]] [--waivers <file.toml>] [--explain] [--sarif <file>] [--evidence <file>] [--json]
 scopedrift git <base>..<head> --path <file> [--repo <dir>] [--format <fmt>] [--fail-on <widening|description|any>] [--waivers <file.toml> | --waivers-from-base <path>] [--explain] [--sarif <file>] [--evidence <file>] [--json]
@@ -25,14 +26,33 @@ Default policies:
 - `diff` and `git`: `--fail-on widening` (`CAPABILITY_WIDENED`, `SCHEMA_WIDENED`, `SUSPICIOUS_DESCRIPTION`).
 - `verify`: `--fail-on any` (strict lockfile pin; fails on any unwaived drift unless overridden).
 
+## Delegation check
+
+`check-attenuation` compares the parent to the child with a fixed widening policy. Equal contracts, tool or skill removals and recognized restrictions pass. Any `CAPABILITY_WIDENED`, `SCHEMA_WIDENED` or `SUSPICIOUS_DESCRIPTION` finding exits `1`. Neither `--waivers` nor `--fail-on` is accepted. Either input can be `-` for stdin.
+
+JSON and SARIF use the same findings as `diff`. The parent is `before` and the child is `after`. Receipt subjects `parent_catalog` and `child_catalog` bind the raw input bytes. The canonical SHA-256 digests are in `details.before` and `details.after`. Parse errors and otherwise passing comparisons with unresolved references in changed schemas return `unknown` and exit `2`. A detected violation still fails if another part of the comparison is incomplete.
+
+This is a structural policy check. It cannot establish general schema containment, authenticate a delegation or enforce the declared limits on a running service.
+
 ## Supported catalog formats
 
-Format is auto-detected or pinned with `--format <mcp|openai|anthropic|manifest>`:
+Use `--format auto` (the default) or pin the input format with `--format mcp|openai|anthropic|manifest|a2a`.
 
 1. **MCP `tools/list` JSON (`mcp`)**: `{"tools": [...]}` or JSON-RPC response `{"result": {"tools": [...]}}`. Preserves and diffs full MCP 2026-07-28 fields: `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations` (known + extra fields), `_meta`, `execution`, `icons`, `x-mcp-header`, and any unknown top-level tool keys. Rejects paginated responses carrying a non-null `nextCursor` (including `""`) or non-complete `resultType`.
 2. **OpenAI tool definitions (`openai`)**: `[{"type": "function", "function": {"name", "description", "strict", "parameters"}}]` (or wrapped in `{"tools": [...]}`). `strict: true -> false` is classified as `SCHEMA_WIDENED`.
 3. **Anthropic tool definitions (`anthropic`)**: `[{"name", "description", "input_schema"}]` (or wrapped in `{"tools": [...]}`).
 4. **Declarative capability manifests (`manifest`)**: TOML `[[tool]]` entries supporting `name`, `description`, `effect`, `approval`, `scopes`, `paths`, `egress`, `max_bytes`, and `max_calls`.
+5. **A2A Agent Card JSON (`a2a`)** requires nonempty string fields `name` and `url`, and a `skills` array. Each skill needs a unique nonempty string `id`. Mixed card and tool envelopes are rejected, including when the format is pinned.
+
+### A2A Agent Cards
+
+Supply a local snapshot of `/.well-known/agent.json`. Comparison never contacts the advertised URL. Skills are indexed by ID, independent of their order. The card header is stored as `agent_card` in the lockfile and bound to the skill digests, even when there are no skills. Reports use `@agent` for card fields and the skill ID for paths such as `skills.lookup.inputModes`. A2A finding digests bind the complete card because skills inherit card settings.
+
+- A different `url`, a newly enabled `streaming`, `pushNotifications` or `stateTransitionHistory` flag, and added or modified `capabilities.extensions` are high-severity capability changes.
+- The checker compares `authentication`, `securitySchemes` and `security`. Removing a declaration or introducing an empty or anonymous alternative fails the gate. Each new `security` alternative must require all schemes and scopes of at least one previous alternative when the parent specifies requirements. Changes to existing scheme definitions fail closed because the checker cannot rank authentication mechanisms by strength.
+- New skills and additions to `defaultInputModes`, `defaultOutputModes`, skill `inputModes` or skill `outputModes` widen authority. A missing skill mode list inherits the corresponding card default. Removing a restriction with no declared fallback is treated conservatively.
+- Names, descriptions, `provider`, `documentationUrl`, `version`, tags, examples and unrecognized fields are pinned. Modes, tags and security scopes are sets. Example order is preserved. Look-alike and invisible Unicode checks cover card and skill descriptions, tags and examples. Changes to unmodeled fields fail closed.
+- Use public card data. Legacy `authentication.credentials` values are stored in the lockfile. Authentication findings omit the raw values.
 
 ### Manifest effect lattice
 
@@ -75,6 +95,8 @@ reason = "Approved 4096-byte path limit in PR #42"
 
 ## Constructive widening witnesses (`--explain`)
 
+Removing a `oneOf` branch is a potential `SCHEMA_WIDENED` change. An input that matched two branches used to be rejected and can now match exactly once. Duplicate branches count individually. Even when the branches are disjoint and no witness exists, the widening gate fails conservatively. Removing a branch from `anyOf` still narrows the union.
+
 For a `SCHEMA_WIDENED` finding, `scopedrift` synthesizes a concrete JSON argument and checks it against both schemas with an internal validator:
 
 - **`verified`**: `before` definitely rejects the value and `after` definitely accepts it.
@@ -109,7 +131,7 @@ Both answer server `ping` requests and leave every other server request unanswer
 ## SARIF 2.1.0 & `thulite-evidence-v1`
 
 - `--sarif <file>` writes SARIF 2.1.0 for GitHub Code Scanning. On exit `2` (parse error, incomplete pagination, signature failure), `scopedrift` still writes a valid SARIF envelope with `"executionSuccessful": false` so CI pipelines do not treat crashes as clean passes.
-- `--evidence <file>` (`diff`, `verify`, `git`, `probe`, `audit-fleet`) writes a deterministic `thulite-evidence-v1` receipt with exactly these top-level keys:
+- `--evidence <file>` (`diff`, `check-attenuation`, `verify`, `git`, `probe`, `audit-fleet`) writes a deterministic `thulite-evidence-v1` receipt with exactly these top-level keys:
 
 | Key | Value |
 | --- | --- |

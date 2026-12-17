@@ -1,7 +1,7 @@
 //! Zero-dependency, deterministic diff engine and rug-pull lockfile verifier
 //! for AI agent tool catalogs, MCP `tools/list` schemas, and capability manifests.
 //!
-//! `scopedrift` parses snapshots in MCP, OpenAI, Anthropic, or declarative TOML
+//! `scopedrift` parses snapshots in A2A, MCP, OpenAI, Anthropic, or declarative TOML
 //! capability manifest formats into a canonical, key-order-independent model,
 //! computes FIPS-180-4 SHA-256 digests, classifies capability widenings, schema
 //! loosenings, and heuristic prompt-injection drift, and enforces fail-closed
@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod a2a;
 pub mod confusable;
 pub mod cross;
 pub mod diff;

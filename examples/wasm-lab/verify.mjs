@@ -25,6 +25,11 @@ for (const { id, before, after, expect } of presets) {
   assert.deepEqual([...new Set(findings.map((f) => f.kind))].sort(), expect.kinds, id);
 
   const verified = findings.filter((f) => f.witness?.status === "verified");
+  if (expect.paths) {
+    assert.deepEqual(findings.map((f) => f.path).sort(), expect.paths, id);
+    assert.equal(result.report.before.format, "a2a", id);
+    assert.equal(result.report.after.format, "a2a", id);
+  }
   if (expect.witness) {
     const examples = verified.map((f) => f.witness.example);
     assert.ok(examples.some((e) => expect.witness.test(e)), `${id}: ${examples}`);

@@ -10,6 +10,8 @@ use crate::sha256::Sha256;
 /// Supported catalog input formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InputFormat {
+    /// Agent-to-Agent (A2A) Agent Card JSON.
+    A2a,
     /// Model Context Protocol `tools/list` JSON (plain or JSON-RPC response).
     Mcp,
     /// OpenAI function-calling tool definitions JSON.
@@ -25,6 +27,7 @@ impl InputFormat {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::A2a => "a2a",
             Self::Mcp => "mcp",
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
@@ -32,10 +35,11 @@ impl InputFormat {
         }
     }
 
-    /// Parses a format name (`mcp`, `openai`, `anthropic`, `manifest`).
+    /// Parses a format name (`a2a`, `mcp`, `openai`, `anthropic`, `manifest`).
     #[must_use]
     pub fn parse_name(name: &str) -> Option<Self> {
         match name {
+            "a2a" => Some(Self::A2a),
             "mcp" => Some(Self::Mcp),
             "openai" => Some(Self::OpenAi),
             "anthropic" => Some(Self::Anthropic),
@@ -638,7 +642,9 @@ impl ToolSpec {
 pub struct Catalog {
     /// Detected or explicitly selected source format.
     pub format: InputFormat,
-    /// Tools keyed by unique tool name in deterministic lexicographic order.
+    /// Card-wide A2A fields, including defaults inherited by skills.
+    pub agent_card: Option<JsonValue>,
+    /// Tools keyed by unique tool name (A2A skill ID) in lexicographic order.
     pub tools: BTreeMap<String, ToolSpec>,
 }
 
@@ -651,7 +657,8 @@ impl Catalog {
             .iter()
             .map(|(name, tool)| (name.as_str(), tool.sha256_hex()))
             .collect();
-        compute_catalog_digest(digests.iter().map(|(n, d)| (*n, d.as_str())))
+        let tools = compute_catalog_digest(digests.iter().map(|(n, d)| (*n, d.as_str())));
+        crate::a2a::bind_card(self.agent_card.as_ref(), tools)
     }
 }
 

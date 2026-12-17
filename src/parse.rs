@@ -1,4 +1,4 @@
-//! Auto-detection and strict parsers for MCP, OpenAI, Anthropic, and TOML manifests.
+//! Auto-detection and strict parsers for A2A, MCP, OpenAI, Anthropic, and TOML manifests.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,7 +20,7 @@ pub enum FormatSelection {
 }
 
 impl FormatSelection {
-    /// Parses a CLI `--format` value (`auto`, `mcp`, `openai`, `anthropic`, `manifest`).
+    /// Parses a CLI `--format` value (`auto`, `a2a`, `mcp`, `openai`, `anthropic`, `manifest`).
     #[must_use]
     pub fn parse_name(name: &str) -> Option<Self> {
         if name == "auto" {
@@ -39,6 +39,7 @@ impl FormatSelection {
 /// duplicate tool names.
 pub fn parse_catalog(input: &str, selection: FormatSelection) -> Result<Catalog> {
     match selection {
+        FormatSelection::Explicit(InputFormat::A2a) => crate::a2a::parse(parse_json(input)?),
         FormatSelection::Explicit(InputFormat::Mcp) => parse_mcp_json(input),
         FormatSelection::Explicit(InputFormat::OpenAi) => parse_openai_json(input),
         FormatSelection::Explicit(InputFormat::Anthropic) => parse_anthropic_json(input),
@@ -57,6 +58,7 @@ fn parse_auto(input: &str) -> Result<Catalog> {
         let json = parse_json(input)?;
         let detected = detect_json_format(&json)?;
         return match detected {
+            InputFormat::A2a => crate::a2a::parse(json),
             InputFormat::Mcp => parse_mcp_value(&json),
             InputFormat::OpenAi => parse_openai_value(&json),
             InputFormat::Anthropic => parse_anthropic_value(&json),
@@ -83,6 +85,11 @@ fn looks_like_json_catalog(trimmed: &str) -> bool {
 }
 
 fn reject_ambiguous_envelope(map: &BTreeMap<String, JsonValue>) -> Result<()> {
+    if map.contains_key("skills") && (map.contains_key("tools") || map.contains_key("result")) {
+        return Err(Error::Schema(String::from(
+            "ambiguous A2A and tool catalog envelope",
+        )));
+    }
     if map.contains_key("result") && map.contains_key("tools") {
         return Err(Error::Schema(String::from(
             "ambiguous catalog envelope: contains both `result` and top-level `tools`",
@@ -92,6 +99,11 @@ fn reject_ambiguous_envelope(map: &BTreeMap<String, JsonValue>) -> Result<()> {
 }
 
 fn detect_tool_object_format(obj: &BTreeMap<String, JsonValue>) -> Result<Option<InputFormat>> {
+    if obj.contains_key("skills") {
+        return Err(Error::Schema(String::from(
+            "ambiguous A2A card in tool array",
+        )));
+    }
     let has_openai = obj.contains_key("function")
         || obj.get("type").and_then(JsonValue::as_str) == Some("function");
     let has_anthropic = obj.contains_key("input_schema");
@@ -134,6 +146,9 @@ fn detect_json_format(value: &JsonValue) -> Result<InputFormat> {
     match value {
         JsonValue::Object(map) => {
             reject_ambiguous_envelope(map)?;
+            if map.contains_key("skills") {
+                return Ok(InputFormat::A2a);
+            }
             if let Some(result_obj) = map.get("result").and_then(JsonValue::as_object)
                 && result_obj
                     .get("tools")
@@ -228,6 +243,7 @@ fn parse_mcp_value(value: &JsonValue) -> Result<Catalog> {
                         "MCP JSON-RPC `result` must be an object",
                     )));
                 };
+                reject_ambiguous_envelope(result_obj)?;
                 check_mcp_completeness(result_obj)?;
                 result_obj
                     .get("tools")
@@ -302,6 +318,7 @@ fn parse_mcp_value(value: &JsonValue) -> Result<Catalog> {
     }
 
     Ok(Catalog {
+        agent_card: None,
         format: InputFormat::Mcp,
         tools,
     })
@@ -338,6 +355,11 @@ fn parse_openai_value(value: &JsonValue) -> Result<Catalog> {
                 "OpenAI tool at index {idx} missing `function` object"
             )));
         };
+        if func_obj.contains_key("skills") {
+            return Err(Error::Schema(String::from(
+                "ambiguous A2A card in OpenAI function",
+            )));
+        }
         let name = extract_required_name(func_obj, "OpenAI", idx)?;
         let description = extract_optional_string(func_obj, "description", &name)?;
         let input_schema = extract_optional_schema(func_obj, "parameters", &name)?;
@@ -379,6 +401,7 @@ fn parse_openai_value(value: &JsonValue) -> Result<Catalog> {
     }
 
     Ok(Catalog {
+        agent_card: None,
         format: InputFormat::OpenAi,
         tools,
     })
@@ -427,6 +450,7 @@ fn parse_anthropic_value(value: &JsonValue) -> Result<Catalog> {
     }
 
     Ok(Catalog {
+        agent_card: None,
         format: InputFormat::Anthropic,
         tools,
     })
@@ -544,6 +568,7 @@ fn parse_manifest_toml(input: &str) -> Result<Catalog> {
             )));
         }
         return Ok(Catalog {
+            agent_card: None,
             format: InputFormat::Manifest,
             tools,
         });
@@ -566,6 +591,7 @@ fn parse_manifest_toml(input: &str) -> Result<Catalog> {
     }
 
     Ok(Catalog {
+        agent_card: None,
         format: InputFormat::Manifest,
         tools,
     })

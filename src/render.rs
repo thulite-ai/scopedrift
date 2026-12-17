@@ -6,6 +6,7 @@ use crate::cross::{FleetFinding, FleetReport};
 use crate::diff::{DiffReport, FailOn, Finding, FindingKind, Severity, StaleWaiver};
 use crate::json::{is_display_hazard, write_json_string_visible};
 use crate::lockfile::{LOCKFILE_FORMAT, Lockfile};
+use crate::model::InputFormat;
 use crate::probe::{PROBE_NON_CLAIMS, ProbeReport};
 use crate::sign::sha256_bytes_hex;
 use crate::witness::{WideningWitness, WitnessStatus};
@@ -31,7 +32,7 @@ pub fn render_diff_human_with_explain(
     let mut out = String::new();
     let summary = report.summary();
     let violated = report.has_violation(fail_on);
-    let status = if report.is_unchanged() {
+    let status = if report.is_unchanged() && command != "check-attenuation" {
         "UNCHANGED"
     } else if violated {
         "FAIL"
@@ -39,20 +40,39 @@ pub fn render_diff_human_with_explain(
         "PASS"
     };
 
+    let (left, right) = if command == "check-attenuation" {
+        let _ = writeln!(out, "scopedrift check-attenuation: {status}");
+        ("parent", "child")
+    } else {
+        let _ = writeln!(
+            out,
+            "scopedrift {}: {status} (policy: --fail-on {fail_on})",
+            sanitize_terminal(command)
+        );
+        ("before", "after")
+    };
+    let unit = |fmt| {
+        if fmt == InputFormat::A2a {
+            "skills"
+        } else {
+            "tools"
+        }
+    };
     let _ = writeln!(
         out,
-        "scopedrift {}: {status} (policy: --fail-on {fail_on})",
-        sanitize_terminal(command)
+        "  {left}: {} ({} {}) sha256={}",
+        report.before_format,
+        report.before_tool_count,
+        unit(report.before_format),
+        report.before_catalog_sha256
     );
     let _ = writeln!(
         out,
-        "  before: {} ({} tools) sha256={}",
-        report.before_format, report.before_tool_count, report.before_catalog_sha256
-    );
-    let _ = writeln!(
-        out,
-        "  after:  {} ({} tools) sha256={}",
-        report.after_format, report.after_tool_count, report.after_catalog_sha256
+        "  {right}:  {} ({} {}) sha256={}",
+        report.after_format,
+        report.after_tool_count,
+        unit(report.after_format),
+        report.after_catalog_sha256
     );
 
     if report.findings.is_empty() {
@@ -185,11 +205,11 @@ pub fn sanitize_terminal(text: &str) -> String {
     out
 }
 
-/// Renders a deterministic Schema-1 JSON report for `diff`, `verify`, or `git`.
+/// Renders a deterministic Schema-1 JSON report for catalog comparisons.
 #[must_use]
 pub fn render_diff_json(command: &str, report: &DiffReport, fail_on: FailOn) -> String {
     let summary = report.summary();
-    let status = if report.is_unchanged() {
+    let status = if report.is_unchanged() && command != "check-attenuation" {
         "unchanged"
     } else if report.has_violation(fail_on) {
         "fail"
@@ -329,7 +349,7 @@ fn write_json_stale_waiver(out: &mut String, s: &StaleWaiver, comma: bool) {
     }
 }
 
-/// Renders a SARIF 2.1.0 document for a completed diff/verify/git report.
+/// Renders a SARIF 2.1.0 document for a completed catalog comparison.
 #[must_use]
 #[allow(
     clippy::too_many_lines,

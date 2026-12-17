@@ -1,5 +1,7 @@
 //! Deterministic, order-independent structural diff engine and severity lattice.
 
+mod a2a;
+
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -320,6 +322,46 @@ impl DiffReport {
 pub fn diff_catalogs(before: &Catalog, after: &Catalog) -> DiffReport {
     let mut findings = Vec::new();
     let mut unresolved_refs = Vec::new();
+    let before_catalog_sha256 = before.catalog_sha256_hex();
+    let after_catalog_sha256 = after.catalog_sha256_hex();
+    if before.agent_card.is_some() || after.agent_card.is_some() {
+        a2a::compare(
+            before,
+            after,
+            &before_catalog_sha256,
+            &after_catalog_sha256,
+            &mut findings,
+        );
+    } else {
+        diff_tools(before, after, &mut findings, &mut unresolved_refs);
+    }
+    findings.sort_by(|a, b| {
+        a.tool
+            .cmp(&b.tool)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+
+    DiffReport {
+        before_format: before.format,
+        after_format: after.format,
+        before_catalog_sha256,
+        after_catalog_sha256,
+        before_tool_count: before.tools.len(),
+        after_tool_count: after.tools.len(),
+        findings,
+        stale_waivers: Vec::new(),
+        unresolved_refs,
+    }
+}
+
+fn diff_tools(
+    before: &Catalog,
+    after: &Catalog,
+    findings: &mut Vec<Finding>,
+    unresolved_refs: &mut Vec<String>,
+) {
     let mut all_names = BTreeSet::new();
     for name in before.tools.keys() {
         all_names.insert(name.as_str());
@@ -343,7 +385,7 @@ pub fn diff_catalogs(before: &Catalog, after: &Catalog) -> DiffReport {
                     None,
                     Some(after_sha.clone()),
                 ));
-                scan_new_tool_descriptions(after_tool, &after_sha, &mut findings);
+                scan_new_tool_descriptions(after_tool, &after_sha, findings);
             }
             (Some(before_tool), None) => {
                 let before_sha = before_tool.sha256_hex();
@@ -369,8 +411,8 @@ pub fn diff_catalogs(before: &Catalog, after: &Catalog) -> DiffReport {
                     tool: name,
                     before_sha: &before_sha,
                     after_sha: &after_sha,
-                    findings: &mut findings,
-                    unresolved_refs: &mut unresolved_refs,
+                    findings,
+                    unresolved_refs,
                     before_schema: None,
                     defs_are_inert: false,
                 };
@@ -395,26 +437,6 @@ pub fn diff_catalogs(before: &Catalog, after: &Catalog) -> DiffReport {
             }
             (None, None) => {}
         }
-    }
-
-    findings.sort_by(|a, b| {
-        a.tool
-            .cmp(&b.tool)
-            .then_with(|| a.kind.cmp(&b.kind))
-            .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| a.message.cmp(&b.message))
-    });
-
-    DiffReport {
-        before_format: before.format,
-        after_format: after.format,
-        before_catalog_sha256: before.catalog_sha256_hex(),
-        after_catalog_sha256: after.catalog_sha256_hex(),
-        before_tool_count: before.tools.len(),
-        after_tool_count: after.tools.len(),
-        findings,
-        stale_waivers: Vec::new(),
-        unresolved_refs,
     }
 }
 
@@ -2829,6 +2851,34 @@ fn diff_union_combinator(
             None,
             Some(JsonValue::Array(new.to_vec()).to_canonical_json()),
         ),
+        (Some(old), Some(new)) if keyword == "oneOf" => {
+            // Count duplicates: [A, A] rejects every instance, while [A] accepts A.
+            // A set difference would miss removing just one copy.
+            let mut changes = BTreeMap::<String, (usize, usize)>::new();
+            for branch in old {
+                changes.entry(branch.to_canonical_json()).or_default().0 += 1;
+            }
+            for branch in new {
+                changes.entry(branch.to_canonical_json()).or_default().1 += 1;
+            }
+            for (branch, (prior, current)) in changes {
+                if prior == current {
+                    continue;
+                }
+                let message = if prior > current {
+                    "`oneOf` branch removed (potential widening: overlapping matches may now match exactly once)"
+                } else {
+                    "new `oneOf` branch added"
+                };
+                ctx.push(
+                    FindingKind::SchemaWidened,
+                    field_path.clone(),
+                    message,
+                    (prior > current).then(|| branch.clone()),
+                    (prior < current).then_some(branch),
+                );
+            }
+        }
         (Some(old), Some(new)) => {
             let old_set: BTreeSet<String> = old.iter().map(JsonValue::to_canonical_json).collect();
             let new_set: BTreeSet<String> = new.iter().map(JsonValue::to_canonical_json).collect();
