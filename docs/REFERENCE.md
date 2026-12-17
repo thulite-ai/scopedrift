@@ -93,14 +93,16 @@ reason = "Approved 4096-byte path limit in PR #42"
 - `scopedrift verify - --lock scopedrift.lock --sig scopedrift.lock.sig --allowed-signers allowed_signers --principal ci@example.com` verifies the signature via `ssh-keygen -Y verify` before checking catalog integrity.
 - Alternatively, pin the raw lockfile bytes out of band with `--expect-lock-sha256 <64-hex>`.
 
-## Constructive widening witnesses (`--explain`)
+## Constructive widening witnesses (default & `--explain`)
 
 Removing a `oneOf` branch is a potential `SCHEMA_WIDENED` change. An input that matched two branches used to be rejected and can now match exactly once. Duplicate branches count individually. Even when the branches are disjoint and no witness exists, the widening gate fails conservatively. Removing a branch from `anyOf` still narrows the union.
 
 For a `SCHEMA_WIDENED` finding, `scopedrift` synthesizes a concrete JSON argument and checks it against both schemas with an internal validator:
 
-- **`verified`**: `before` definitely rejects the value and `after` definitely accepts it.
-- **`undecided`**: no such value was found, or a schema that applies to it is not fully modeled, or either schema has a `$ref` that cannot be resolved.
+- **`verified`**: `before` definitely rejects the value, `after` definitely accepts it, and (where constructible) `before` with only that single constraint loosened accepts it too. Core verified witnesses are printed by default; `--explain` adds rule evidence, undecided witness diagnostics, and suspicious description diffs.
+- **`undecided`**: no isolated value was found, or a schema that applies to it is not fully modeled, or either schema has a `$ref` that cannot be resolved.
+
+Human terminal output uses subtle ANSI colors only when stdout/stderr is a TTY and honors `NO_COLOR`, `CLICOLOR=0`, and `TERM=dumb`; piped output is always ANSI-free.
 
 The validator works from an allow-list. These keywords are implemented: `type`, `enum`, `const`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` (integers), `minItems`, `maxItems`, `uniqueItems`, `items` (one schema), `minProperties`, `maxProperties`, `required`, `properties`, `additionalProperties`, `allOf`, `anyOf` and `oneOf`. Annotations (`title`, `description`, `default`, `examples`, `deprecated`, `readOnly`, `writeOnly`, `$comment`, `x-mcp-header`) are ignored. Any other keyword, a malformed value, or an unknown `$schema` leaves the schema undecided.
 

@@ -365,6 +365,10 @@ fn verified_widening_witnesses_and_pattern_undecided() {
     assert_eq!(enum_w.status, WitnessStatus::Verified, "{enum_w:?}");
     let ex = enum_w.example_json.as_deref().unwrap();
     assert!(ex.contains("\"exec\""), "witness should contain exec: {ex}");
+    assert!(
+        ex.contains("\"dry_run\":true"),
+        "enum witness must preserve before's required dry_run: {ex}"
+    );
 
     // Check maximum widening witness
     let max_f = report
@@ -374,7 +378,12 @@ fn verified_widening_witnesses_and_pattern_undecided() {
         .expect("missing maximum finding");
     let max_w = max_f.witness.as_ref().expect("expected witness on maximum");
     assert_eq!(max_w.status, WitnessStatus::Verified, "{max_w:?}");
-    assert!(max_w.example_json.as_deref().unwrap().contains("11"));
+    let max_ex = max_w.example_json.as_deref().unwrap();
+    assert!(max_ex.contains("11"), "max witness: {max_ex}");
+    assert!(
+        max_ex.contains("\"dry_run\":true"),
+        "max witness must preserve before's required dry_run: {max_ex}"
+    );
 
     // Check required drop witness
     let req_f = report
@@ -400,6 +409,11 @@ fn verified_widening_witnesses_and_pattern_undecided() {
         .as_ref()
         .expect("expected witness on additionalProperties");
     assert_eq!(add_w.status, WitnessStatus::Verified, "{add_w:?}");
+    let add_ex = add_w.example_json.as_deref().unwrap();
+    assert!(
+        add_ex.contains("\"dry_run\":true"),
+        "additionalProperties witness must preserve before's required dry_run: {add_ex}"
+    );
 
     // Pattern relaxation MUST report Undecided (fail closed, never fake verified)
     let pat_f = report
@@ -965,4 +979,167 @@ fn git_waivers_from_base_blocks_pr_self_waiver() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quick_demo_and_multi_widening_witnesses_are_strictly_isolated() {
+    use scopedrift::witness::validate_value;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let before_text = fs::read_to_string(root.join("examples/quick-demo/before.json")).unwrap();
+    let after_text = fs::read_to_string(root.join("examples/quick-demo/after.json")).unwrap();
+    let before = parse_catalog(&before_text, FormatSelection::Explicit(InputFormat::Mcp)).unwrap();
+    let after = parse_catalog(&after_text, FormatSelection::Explicit(InputFormat::Mcp)).unwrap();
+    let report = diff_catalogs(&before, &after);
+
+    let find_witness = |path: &str| {
+        report
+            .findings
+            .iter()
+            .find(|f| f.path == path && f.kind == FindingKind::SchemaWidened)
+            .unwrap_or_else(|| panic!("missing SCHEMA_WIDENED at {path}"))
+            .witness
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing witness at {path}"))
+    };
+
+    let enum_w = find_witness("inputSchema.properties.mode.enum");
+    assert_eq!(enum_w.status, WitnessStatus::Verified);
+    assert_eq!(
+        enum_w.example_json.as_deref(),
+        Some(r#"{"dry_run":true,"mode":"exec","path":"a"}"#)
+    );
+    // Re-verify against `before` with ONLY `mode.enum` loosened!
+    let before_only_enum = parse_json(&before_text.replace(r#"["read"]"#, r#"["read","exec"]"#))
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .get("inputSchema")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        validate_value(
+            &parse_json(enum_w.example_json.as_deref().unwrap()).unwrap(),
+            &before_only_enum,
+            0
+        ),
+        Some(true)
+    );
+
+    let add_w = find_witness("inputSchema.additionalProperties");
+    assert_eq!(add_w.status, WitnessStatus::Verified);
+    assert_eq!(
+        add_w.example_json.as_deref(),
+        Some(r#"{"__scopedrift_undeclared":true,"dry_run":true,"path":"a"}"#)
+    );
+
+    let max_w = find_witness("inputSchema.properties.path.maxLength");
+    assert_eq!(max_w.status, WitnessStatus::Verified);
+    let max_val = parse_json(max_w.example_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        max_val
+            .get("dry_run")
+            .and_then(scopedrift::json::JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        max_val
+            .get("path")
+            .and_then(scopedrift::json::JsonValue::as_str)
+            .map(str::len),
+        Some(257)
+    );
+
+    let req_w = find_witness("inputSchema.required");
+    assert_eq!(req_w.status, WitnessStatus::Verified);
+    assert_eq!(req_w.example_json.as_deref(), Some(r#"{"path":"a"}"#));
+
+    // Multiple dropped required fields + multiple added enum values each get
+    // their own isolated witness.
+    let multi_before = r#"{
+        "tools": [{
+            "name": "deploy",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["env", "dry_run", "confirm"],
+                "properties": {
+                    "env": { "type": "string", "enum": ["dev"] },
+                    "dry_run": { "type": "boolean" },
+                    "confirm": { "type": "boolean" }
+                }
+            }
+        }]
+    }"#;
+    let multi_after = r#"{
+        "tools": [{
+            "name": "deploy",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["env"],
+                "properties": {
+                    "env": { "type": "string", "enum": ["dev", "staging", "prod"] },
+                    "dry_run": { "type": "boolean" },
+                    "confirm": { "type": "boolean" }
+                }
+            }
+        }]
+    }"#;
+    let mb = parse_catalog(multi_before, FormatSelection::Auto).unwrap();
+    let ma = parse_catalog(multi_after, FormatSelection::Auto).unwrap();
+    let mrep = diff_catalogs(&mb, &ma);
+
+    let drop_confirm = mrep
+        .findings
+        .iter()
+        .find(|f| f.path == "inputSchema.required" && f.before.as_deref() == Some("confirm"))
+        .unwrap();
+    assert_eq!(
+        drop_confirm
+            .witness
+            .as_ref()
+            .unwrap()
+            .example_json
+            .as_deref(),
+        Some(r#"{"dry_run":true,"env":"dev"}"#)
+    );
+    let drop_dry = mrep
+        .findings
+        .iter()
+        .find(|f| f.path == "inputSchema.required" && f.before.as_deref() == Some("dry_run"))
+        .unwrap();
+    assert_eq!(
+        drop_dry.witness.as_ref().unwrap().example_json.as_deref(),
+        Some(r#"{"confirm":true,"env":"dev"}"#)
+    );
+    let enum_prod = mrep
+        .findings
+        .iter()
+        .find(|f| {
+            f.path == "inputSchema.properties.env.enum" && f.after.as_deref() == Some("\"prod\"")
+        })
+        .unwrap();
+    assert_eq!(
+        enum_prod.witness.as_ref().unwrap().example_json.as_deref(),
+        Some(r#"{"confirm":true,"dry_run":true,"env":"prod"}"#)
+    );
+    let enum_staging = mrep
+        .findings
+        .iter()
+        .find(|f| {
+            f.path == "inputSchema.properties.env.enum" && f.after.as_deref() == Some("\"staging\"")
+        })
+        .unwrap();
+    assert_eq!(
+        enum_staging
+            .witness
+            .as_ref()
+            .unwrap()
+            .example_json
+            .as_deref(),
+        Some(r#"{"confirm":true,"dry_run":true,"env":"staging"}"#)
+    );
 }

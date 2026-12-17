@@ -1,6 +1,7 @@
 //! Structured error types for `scopedrift`.
 
 use std::fmt;
+use std::path::Path;
 
 /// Result alias using [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
@@ -10,6 +11,15 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// Filesystem or stdin/stdout I/O failure.
     Io(std::io::Error),
+    /// Filesystem I/O failure associated with a specific file path.
+    IoPath {
+        /// Operation that failed (e.g. `"reading"` or `"writing"`).
+        action: &'static str,
+        /// Display form of the file path.
+        path: String,
+        /// Underlying OS I/O error.
+        source: std::io::Error,
+    },
     /// Strict RFC 8259 JSON parse error.
     JsonParse {
         /// Human-readable reason for rejection.
@@ -44,10 +54,37 @@ pub enum Error {
     Usage(String),
 }
 
+impl Error {
+    /// Wraps an I/O error that occurred while reading `path`.
+    #[must_use]
+    pub fn io_read(path: &Path, source: std::io::Error) -> Self {
+        Self::IoPath {
+            action: "reading",
+            path: path.display().to_string(),
+            source,
+        }
+    }
+
+    /// Wraps an I/O error that occurred while writing `path`.
+    #[must_use]
+    pub fn io_write(path: &Path, source: std::io::Error) -> Self {
+        Self::IoPath {
+            action: "writing",
+            path: path.display().to_string(),
+            source,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(err) => write!(f, "I/O error: {err}"),
+            Self::IoPath {
+                action,
+                path,
+                source,
+            } => write!(f, "I/O error {action} {path}: {source}"),
             Self::JsonParse {
                 message,
                 line,
@@ -73,6 +110,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
+            Self::IoPath { source, .. } => Some(source),
             Self::JsonParse { .. }
             | Self::TomlParse { .. }
             | Self::Schema(_)

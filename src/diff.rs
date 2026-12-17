@@ -17,7 +17,7 @@ use crate::model::{
 };
 use crate::path::escape_segment;
 use crate::refs::{KeywordShape, keyword_shape, mentions_reference, resolve_local_refs};
-use crate::witness::{WideningWitness, synthesize_widening_witness};
+use crate::witness::{WideningWitness, synthesize_widening_witness_for_finding};
 
 /// Classification of a single detected delta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -420,16 +420,20 @@ fn diff_tools(
                 for finding in findings.get_mut(start_idx..).unwrap_or(&mut []) {
                     if finding.kind == FindingKind::SchemaWidened && finding.witness.is_none() {
                         if finding.path.starts_with("inputSchema") {
-                            finding.witness = synthesize_widening_witness(
+                            finding.witness = synthesize_widening_witness_for_finding(
                                 before_tool.input_schema.as_ref(),
                                 after_tool.input_schema.as_ref(),
                                 &finding.path,
+                                finding.before.as_deref(),
+                                finding.after.as_deref(),
                             );
                         } else if finding.path.starts_with("outputSchema") {
-                            finding.witness = synthesize_widening_witness(
+                            finding.witness = synthesize_widening_witness_for_finding(
                                 before_tool.output_schema.as_ref(),
                                 after_tool.output_schema.as_ref(),
                                 &finding.path,
+                                finding.before.as_deref(),
+                                finding.after.as_deref(),
                             );
                         }
                     }

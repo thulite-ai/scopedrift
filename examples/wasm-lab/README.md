@@ -1,6 +1,6 @@
-# Rug-pull lab
+# scopedrift browser lab
 
-`scopedrift` compiled to WebAssembly, in a page with live before/after editors,
+`scopedrift` compiled to WebAssembly, in a self-contained browser page with live before/after editors,
 five presets, verified witnesses and the `thulite-evidence-v1` receipt. No CDN,
 no npm packages, no crates beyond `scopedrift` itself, and
 `#![forbid(unsafe_code)]` in the Rust entry point.

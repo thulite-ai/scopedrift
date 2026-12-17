@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -15,16 +15,18 @@ use scopedrift::evidence::{Evidence, Subject};
 use scopedrift::git::{parse_rev_range, read_git_blob};
 use scopedrift::json::JsonValue;
 use scopedrift::lockfile::Lockfile;
+use scopedrift::model::InputFormat;
 use scopedrift::parse::{FormatSelection, parse_catalog};
 use scopedrift::probe::{ClientIdentity, ProbeTarget, probe_target_equivocation};
 use scopedrift::probe_http::HttpEndpoint;
 use scopedrift::render::{
-    VERSION, render_diff_human_with_explain, render_diff_json, render_diff_sarif,
-    render_error_sarif, render_fleet_human, render_fleet_json, render_lock_json,
-    render_probe_human, render_probe_json, sanitize_terminal,
+    VERSION, render_diff_human_styled, render_diff_json, render_diff_sarif, render_error_line,
+    render_error_sarif, render_fleet_human_styled, render_fleet_json, render_lock_json,
+    render_probe_human_styled, render_probe_json, sanitize_terminal, should_use_color,
 };
 use scopedrift::sign::{
-    DEFAULT_SSH_NAMESPACE, sign_bytes_ssh, signature_path, verify_bytes_ssh, verify_lockfile_sha256,
+    DEFAULT_SSH_NAMESPACE, sha256_bytes_hex, sign_bytes_ssh, signature_path, verify_bytes_ssh,
+    verify_lockfile_sha256,
 };
 use scopedrift::waiver::{apply_waivers, parse_waivers};
 
@@ -43,8 +45,12 @@ fn main() -> ExitCode {
     match args.and_then(|args| run(&args)) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
-            let text = sanitize_terminal(&err.to_string());
-            let _ = writeln!(io::stderr(), "scopedrift: {text}");
+            let color = should_use_color(io::stderr().is_terminal());
+            let _ = writeln!(
+                io::stderr(),
+                "{}",
+                render_error_line(&err.to_string(), color)
+            );
             ExitCode::from(EXIT_ERROR)
         }
     }
@@ -282,12 +288,39 @@ fn run_lock(args: &[String]) -> Result<u8> {
             Some(key) => Some(sign_bytes_ssh(&key, &namespace, lock_toml.as_bytes())?),
             None => None,
         };
-        fs::write(&out_path, &lock_toml)?;
-        if let Some(signature) = signature {
-            fs::write(signature_path(&out_path), signature)?;
-        }
+        write_file_bytes(&out_path, lock_toml.as_bytes())?;
+        let sig_written = if let Some(signature) = signature {
+            let sig_path = signature_path(&out_path);
+            write_file_bytes(&sig_path, &signature)?;
+            Some(sig_path)
+        } else {
+            None
+        };
         if json_output {
             io::stdout().write_all(render_lock_json(&lockfile).as_bytes())?;
+        } else {
+            let lock_sha = sha256_bytes_hex(lock_toml.as_bytes());
+            let count = lockfile.tools.len();
+            let unit = if lockfile.source_format == InputFormat::A2a {
+                if count == 1 { "skill" } else { "skills" }
+            } else if count == 1 {
+                "tool"
+            } else {
+                "tools"
+            };
+            let clean_path = sanitize_terminal(&out_path.display().to_string());
+            if let Some(sig_path) = sig_written {
+                let clean_sig = sanitize_terminal(&sig_path.display().to_string());
+                writeln!(
+                    io::stdout(),
+                    "wrote {clean_path} ({count} {unit}, sha256={lock_sha}, sig={clean_sig})"
+                )?;
+            } else {
+                writeln!(
+                    io::stdout(),
+                    "wrote {clean_path} ({count} {unit}, sha256={lock_sha})"
+                )?;
+            }
         }
     } else if json_output {
         io::stdout().write_all(render_lock_json(&lockfile).as_bytes())?;
@@ -627,9 +660,14 @@ fn run_probe(args: &[String]) -> Result<u8> {
         }
     }
 
-    if server_cmd.is_empty() == url.is_none() {
+    if server_cmd.is_empty() && url.is_none() {
         return Err(Error::Usage(String::from(
-            "`probe` requires either a server command after `--` (e.g. `scopedrift probe -- node server.js`) or `--url http://...`, not both",
+            "`probe` requires a target: pass a server command after `--` (e.g. `scopedrift probe -- node server.js`) or `--url http://...`",
+        )));
+    }
+    if !server_cmd.is_empty() && url.is_some() {
+        return Err(Error::Usage(String::from(
+            "`probe` accepts either a server command after `--` or `--url http://...`, not both",
         )));
     }
     let endpoint = url.as_deref().map(HttpEndpoint::parse).transpose()?;
@@ -655,7 +693,7 @@ fn run_probe(args: &[String]) -> Result<u8> {
         let mut merged = report.baseline.merged_tools_json.to_canonical_json();
         merged.push('\n');
         if let Some(out_path) = &output_path {
-            fs::write(out_path, &merged)?;
+            write_file_bytes(out_path, merged.as_bytes())?;
             subjects.push(Subject::of_bytes(
                 "output_catalog",
                 &out_path.display().to_string(),
@@ -666,13 +704,14 @@ fn run_probe(args: &[String]) -> Result<u8> {
         write_evidence(&sinks, &evidence)?;
 
         // Single-shot capture prints the merged `{"tools":[...]}` JSON directly so it
-        // pipes straight into `scopedrift lock -` or `redeye manifest snapshot`.
+        // pipes straight into `scopedrift lock -` or another tool.
+        let stdout_color = should_use_color(io::stdout().is_terminal());
         let rendered = if output_path.is_none() && !multi_view && !sinks.json_output {
             merged
         } else if sinks.json_output {
             render_probe_json(&report)
         } else {
-            render_probe_human(&report, sinks.explain)
+            render_probe_human_styled(&report, sinks.explain, stdout_color)
         };
         io::stdout().write_all(rendered.as_bytes())?;
         Ok(evidence.exit_code())
@@ -730,10 +769,11 @@ fn run_audit_fleet(args: &[String]) -> Result<u8> {
         let report = audit_fleet(&catalogs);
         let evidence = Evidence::for_fleet(&report).with_subjects(std::mem::take(subjects));
         write_evidence(&sinks, &evidence)?;
+        let stdout_color = should_use_color(io::stdout().is_terminal());
         let rendered = if sinks.json_output {
             render_fleet_json(&report)
         } else {
-            render_fleet_human(&report)
+            render_fleet_human_styled(&report, stdout_color)
         };
         io::stdout().write_all(rendered.as_bytes())?;
         Ok(evidence.exit_code())
@@ -789,16 +829,17 @@ fn emit_diff_report(
     evidence: &Evidence,
 ) -> Result<u8> {
     if let Some(path) = &sinks.sarif_path {
-        fs::write(
+        write_file_bytes(
             path,
-            render_diff_sarif(command, report, fail_on, artifact_uri),
+            render_diff_sarif(command, report, fail_on, artifact_uri).as_bytes(),
         )?;
     }
     write_evidence(sinks, evidence)?;
+    let stdout_color = should_use_color(io::stdout().is_terminal());
     let rendered = if sinks.json_output {
         render_diff_json(command, report, fail_on)
     } else {
-        render_diff_human_with_explain(command, report, fail_on, sinks.explain)
+        render_diff_human_styled(command, report, fail_on, sinks.explain, stdout_color)
     };
     io::stdout().write_all(rendered.as_bytes())?;
     Ok(evidence.exit_code())
@@ -806,9 +847,13 @@ fn emit_diff_report(
 
 fn write_evidence(sinks: &OutputSinks, evidence: &Evidence) -> Result<()> {
     if let Some(path) = &sinks.evidence_path {
-        fs::write(path, evidence.to_json())?;
+        write_file_bytes(path, evidence.to_json().as_bytes())?;
     }
     Ok(())
+}
+
+fn write_file_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    fs::write(path, bytes).map_err(|err| Error::io_write(path, err))
 }
 
 fn read_input(role: &str, path: &str, subjects: &mut Vec<Subject>) -> Result<String> {
@@ -823,7 +868,8 @@ fn read_input(role: &str, path: &str, subjects: &mut Vec<Subject>) -> Result<Str
 
 fn read_file(role: &str, path: &Path, subjects: &mut Vec<Subject>) -> Result<String> {
     let name = path.display().to_string();
-    bind_input(role, &name, fs::read(path)?, subjects)
+    let bytes = fs::read(path).map_err(|err| Error::io_read(path, err))?;
+    bind_input(role, &name, bytes, subjects)
 }
 
 /// Records the digest of the bytes just read, then decodes that same buffer.

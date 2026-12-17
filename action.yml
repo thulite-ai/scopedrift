@@ -1,28 +1,28 @@
 name: "scopedrift"
-description: "Detect MCP/OpenAI/Anthropic tool capability widenings, rug-pulls, and prompt-injection drift in CI"
+description: "Detect MCP/OpenAI/Anthropic/A2A tool capability widenings, rug-pulls, and prompt-injection drift in CI"
 branding:
   icon: "shield"
   color: "orange"
 
 inputs:
   mode:
-    description: "Subcommand to run: git, diff, verify, or audit-fleet"
+    description: "Subcommand to run: git, diff, verify, check-attenuation, or audit-fleet"
     required: false
     default: "git"
   range:
-    description: "Git revision range (<base>..<head>) when mode=git"
+    description: "Git revision range (<base>..<head>) when mode=git (auto-derived from PR/push event if omitted)"
     required: false
     default: ""
   path:
-    description: "Repo-relative catalog path when mode=git"
+    description: "Repo-relative catalog path when mode=git (or space-separated paths for audit-fleet)"
     required: false
     default: ""
   before:
-    description: "Before catalog file when mode=diff"
+    description: "Before catalog file when mode=diff (or parent catalog when mode=check-attenuation)"
     required: false
     default: ""
   after:
-    description: "After catalog file when mode=diff or input when mode=verify"
+    description: "After catalog file when mode=diff, child catalog when mode=check-attenuation, or input when mode=verify"
     required: false
     default: ""
   lock:
@@ -42,11 +42,15 @@ inputs:
     required: false
     default: "widening"
   explain:
-    description: "Include verified JSON Schema widening witnesses (true/false)"
+    description: "Include deeper rule evidence and undecided witness diagnostics (true/false)"
+    required: false
+    default: "true"
+  annotations:
+    description: "Emit GitHub Actions ::error annotations on policy violations (true/false)"
     required: false
     default: "true"
   sarif-out:
-    description: "Optional path to write SARIF 2.1.0 output"
+    description: "Optional path to write SARIF 2.1.0 output (upload via github/codeql-action/upload-sarif for GitHub Code Scanning)"
     required: false
     default: ""
   evidence-out:
@@ -70,42 +74,224 @@ runs:
         SD_WAIVERS_BASE: ${{ inputs.waivers-from-base }}
         SD_FAIL_ON: ${{ inputs.fail-on }}
         SD_EXPLAIN: ${{ inputs.explain }}
+        SD_ANNOTATIONS: ${{ inputs.annotations }}
         SD_SARIF: ${{ inputs.sarif-out }}
         SD_EVIDENCE: ${{ inputs.evidence-out }}
+        SD_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        SD_PUSH_BEFORE: ${{ github.event.before }}
+        SD_HEAD_SHA: ${{ github.sha }}
       run: |
         set -euo pipefail
-        if ! command -v scopedrift >/dev/null 2>&1; then
-          cargo install --locked scopedrift
+
+        WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/scopedrift-action.XXXXXX")"
+        cleanup() { rm -rf "$WORK_DIR"; }
+        trap cleanup EXIT
+
+        install_prebuilt() {
+          local tag="${GITHUB_ACTION_REF:-}"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$ ]]; then
+            return 1
+          fi
+          local os arch target
+          os="$(uname -s)"
+          arch="$(uname -m)"
+          case "${os}:${arch}" in
+            Linux:x86_64)  target="x86_64-unknown-linux-gnu" ;;
+            Darwin:arm64)  target="aarch64-apple-darwin" ;;
+            Darwin:x86_64) target="x86_64-apple-darwin" ;;
+            *) return 1 ;;
+          esac
+
+          local repo="${GITHUB_ACTION_REPOSITORY:-thulite-ai/scopedrift}"
+          local stem="scopedrift-${tag}-${target}"
+          local archive="${stem}.tar.gz"
+          local base_url="https://github.com/${repo}/releases/download/${tag}"
+
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 2 \
+            -o "${WORK_DIR}/SHA256SUMS" "${base_url}/SHA256SUMS" || return 1
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 2 \
+            -o "${WORK_DIR}/${archive}" "${base_url}/${archive}" || return 1
+
+          local expected_line
+          expected_line="$(grep -E "^[0-9a-f]{64}  ${archive}$" "${WORK_DIR}/SHA256SUMS" || true)"
+          if [ -z "$expected_line" ]; then
+            echo "scopedrift action: ${archive} not listed in SHA256SUMS" >&2
+            return 1
+          fi
+          printf '%s\n' "$expected_line" > "${WORK_DIR}/expected.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$WORK_DIR" && sha256sum -c expected.sha256 >/dev/null) || return 1
+          elif command -v shasum >/dev/null 2>&1; then
+            (cd "$WORK_DIR" && shasum -a 256 -c expected.sha256 >/dev/null) || return 1
+          else
+            return 1
+          fi
+
+          tar -xzf "${WORK_DIR}/${archive}" -C "$WORK_DIR" || return 1
+          if [ -x "${WORK_DIR}/${stem}/scopedrift" ]; then
+            SCOPEDRIFT_BIN="${WORK_DIR}/${stem}/scopedrift"
+            return 0
+          fi
+          return 1
+        }
+
+        SCOPEDRIFT_BIN=""
+        if command -v scopedrift >/dev/null 2>&1; then
+          SCOPEDRIFT_BIN="$(command -v scopedrift)"
+        elif install_prebuilt; then
+          :
+        elif [ -n "${GITHUB_ACTION_PATH:-}" ] && [ -f "${GITHUB_ACTION_PATH}/Cargo.toml" ]; then
+          echo "scopedrift action: prebuilt release unavailable; building offline from action source" >&2
+          BUILD_DIR="${RUNNER_TEMP:-/tmp}/scopedrift-build"
+          cargo build --release --locked --offline \
+            --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml" \
+            --target-dir "$BUILD_DIR"
+          SCOPEDRIFT_BIN="${BUILD_DIR}/release/scopedrift"
+        else
+          echo "scopedrift action: unable to obtain scopedrift binary" >&2
+          exit 2
         fi
+
+        EVIDENCE_FILE="$SD_EVIDENCE"
+        if [ -z "$EVIDENCE_FILE" ]; then
+          EVIDENCE_FILE="${WORK_DIR}/evidence.json"
+        fi
+
+        ANNOTATION_FILE=""
         ARGS=()
         case "$SD_MODE" in
           git)
-            ARGS=(git "$SD_RANGE" --path "$SD_PATH" --fail-on "$SD_FAIL_ON")
+            RANGE="$SD_RANGE"
+            if [ -z "$RANGE" ]; then
+              if [ -n "$SD_PR_BASE_SHA" ] && [ -n "$SD_HEAD_SHA" ]; then
+                RANGE="${SD_PR_BASE_SHA}..${SD_HEAD_SHA}"
+              elif [ -n "$SD_PUSH_BEFORE" ] && [ "$SD_PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && [ -n "$SD_HEAD_SHA" ]; then
+                RANGE="${SD_PUSH_BEFORE}..${SD_HEAD_SHA}"
+              else
+                RANGE="HEAD~1..HEAD"
+              fi
+            fi
+            ARGS=(git "$RANGE" --path "$SD_PATH" --fail-on "$SD_FAIL_ON")
             if [ -n "$SD_WAIVERS_BASE" ]; then
               ARGS+=(--waivers-from-base "$SD_WAIVERS_BASE")
             fi
+            ANNOTATION_FILE="$SD_PATH"
             ;;
           diff)
             ARGS=(diff "$SD_BEFORE" "$SD_AFTER" --fail-on "$SD_FAIL_ON")
+            ANNOTATION_FILE="$SD_AFTER"
+            ;;
+          check-attenuation)
+            ARGS=(check-attenuation "$SD_BEFORE" "$SD_AFTER")
+            ANNOTATION_FILE="$SD_AFTER"
             ;;
           verify)
             ARGS=(verify "$SD_AFTER" --lock "$SD_LOCK" --fail-on "$SD_FAIL_ON")
             if [ -n "$SD_EXPECT_SHA" ]; then
               ARGS+=(--expect-lock-sha256 "$SD_EXPECT_SHA")
             fi
+            ANNOTATION_FILE="$SD_AFTER"
+            ;;
+          audit-fleet)
+            # shellcheck disable=SC2206
+            FLEET_PATHS=($SD_PATH)
+            ARGS=(audit-fleet "${FLEET_PATHS[@]}")
             ;;
           *)
             echo "scopedrift action: unsupported mode '$SD_MODE'" >&2
             exit 2
             ;;
         esac
-        if [ "$SD_EXPLAIN" = "true" ]; then
+
+        if [ "$SD_EXPLAIN" = "true" ] && [ "$SD_MODE" != "audit-fleet" ]; then
           ARGS+=(--explain)
         fi
-        if [ -n "$SD_SARIF" ]; then
+        if [ -n "$SD_SARIF" ] && [ "$SD_MODE" != "audit-fleet" ]; then
           ARGS+=(--sarif "$SD_SARIF")
         fi
-        if [ -n "$SD_EVIDENCE" ]; then
-          ARGS+=(--evidence "$SD_EVIDENCE")
+        ARGS+=(--evidence "$EVIDENCE_FILE")
+
+        EXIT_CODE=0
+        "$SCOPEDRIFT_BIN" "${ARGS[@]}" || EXIT_CODE=$?
+
+        if [ "$SD_ANNOTATIONS" = "true" ] && [ "$EXIT_CODE" -eq 1 ] && [ -f "$EVIDENCE_FILE" ] && command -v python3 >/dev/null 2>&1; then
+          SD_EVIDENCE_FILE="$EVIDENCE_FILE" \
+          SD_ANNOTATION_FILE="$ANNOTATION_FILE" \
+          SD_ACTION_MODE="$SD_MODE" \
+          SD_ACTION_FAIL_ON="$SD_FAIL_ON" \
+          python3 - <<'PY'
+        import json, os
+
+        def esc_prop(s):
+            return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(":", "%3A").replace(",", "%2C")
+
+        def esc_data(s):
+            return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+        def triggers(kind, policy, mode):
+            if mode in ("audit-fleet", "check-attenuation"):
+                return True
+            if policy == "any":
+                return True
+            if policy == "description":
+                return kind in ("CAPABILITY_WIDENED", "SCHEMA_WIDENED", "SUSPICIOUS_DESCRIPTION", "DESCRIPTION_DRIFT")
+            return kind in ("CAPABILITY_WIDENED", "SCHEMA_WIDENED", "SUSPICIOUS_DESCRIPTION")
+
+        def compact_witness(raw):
+            try:
+                val = json.loads(raw)
+            except Exception:
+                return raw
+            def walk(v):
+                if isinstance(v, str) and len(v) > 64:
+                    ch = v[0]
+                    if all(c == ch for c in v) and 33 <= ord(ch) <= 126 and ch not in "\"'\\":
+                        return f"{ch * 12}... ({len(v)}x '{ch}')"
+                    return f"{v[:32]}... ({len(v)} chars)"
+                if isinstance(v, list):
+                    return [walk(x) for x in v[:3]] + ([f"... ({len(v)} items total)"] if len(v) > 8 else [walk(x) for x in v[3:]])
+                if isinstance(v, dict):
+                    items = list(v.items())
+                    kept = items if len(items) <= 16 else items[:8]
+                    out = {k: walk(val) for k, val in kept}
+                    if len(items) > 16:
+                        out["..."] = f"({len(items)} keys total)"
+                    return out
+                return v
+            return json.dumps(walk(val), separators=(",", ":"))
+
+        with open(os.environ["SD_EVIDENCE_FILE"], "r", encoding="utf-8") as fh:
+            receipt = json.load(fh)
+
+        mode = os.environ["SD_ACTION_MODE"]
+        policy = os.environ["SD_ACTION_FAIL_ON"]
+        target_file = os.environ.get("SD_ANNOTATION_FILE", "")
+        findings = receipt.get("details", {}).get("findings", [])
+
+        for f in findings:
+            if f.get("waived"):
+                continue
+            kind = f.get("kind", "FINDING")
+            if not triggers(kind, policy, mode):
+                continue
+            tool = f.get("tool", "")
+            path = f.get("path", "")
+            msg = f.get("message", "")
+            witness = f.get("witness") or {}
+            if witness.get("status") == "verified" and witness.get("example"):
+                msg = f"{msg} | witness: {compact_witness(witness['example'])}"
+            title = f"scopedrift [{kind}] {tool} @ {path}" if tool and path else f"scopedrift [{kind}]"
+            props = [f"title={esc_prop(title)}"]
+            if target_file:
+                props.insert(0, f"file={esc_prop(target_file)}")
+            print(f"::error {','.join(props)}::{esc_data(msg)}")
+        PY
+        elif [ "$SD_ANNOTATIONS" = "true" ] && [ "$EXIT_CODE" -eq 2 ]; then
+          echo "::error title=scopedrift error::scopedrift exited with status 2 (parse, usage, or verification error)"
         fi
-        exec scopedrift "${ARGS[@]}"
+
+        if [ -n "$SD_SARIF" ] && [ -f "$SD_SARIF" ]; then
+          echo "scopedrift: wrote SARIF 2.1.0 report to ${SD_SARIF} (upload via github/codeql-action/upload-sarif to surface alerts in GitHub Code Scanning)"
+        fi
+
+        exit "$EXIT_CODE"

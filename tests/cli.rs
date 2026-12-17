@@ -634,3 +634,149 @@ fn cli_rejects_ambiguous_envelopes_mixed_formats_and_sanitizes_ansi() {
         "expected escaped ANSI sequence in stdout: {stdout}"
     );
 }
+
+#[test]
+fn cli_ux_default_witness_compact_json_per_tool_header_desc_diff_lock_and_io_paths() {
+    use scopedrift::render::{compact_display_json, render_diff_human_styled, render_error_line};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let before = root.join("examples/quick-demo/before.json");
+    let after = root.join("examples/quick-demo/after.json");
+
+    // 1. Default `diff` (no --explain) prints core verified witnesses, compact valid JSON,
+    //    and a single per-tool after_sha256 header instead of repeating it 7 times.
+    let out = run_cli(&["diff", before.to_str().unwrap(), after.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        !stdout.contains('\u{001b}'),
+        "piped output must be ANSI-free"
+    );
+    assert_eq!(
+        stdout.matches("after_sha256:").count(),
+        1,
+        "after_sha256 should appear once in per-tool header:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("tool read_file (after_sha256:"),
+        "missing per-tool header:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(r#"witness (verified): {"dry_run":true,"mode":"exec","path":"a"}"#),
+        "default diff must show isolated enum witness:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            r#"witness (verified): {"dry_run":true,"path":"aaaaaaaaaaaa... (257x 'a')"}"#
+        ),
+        "long witness string must be compacted as valid JSON with (257x 'a'):\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("evidence:"),
+        "default diff should reserve `evidence:` lines for --explain:\n{stdout}"
+    );
+
+    // Compact witness JSON is always syntactically valid JSON.
+    let long_raw = format!(r#"{{"dry_run":true,"path":"{}"}}"#, "a".repeat(257));
+    let compacted = compact_display_json(&long_raw);
+    assert_eq!(
+        compacted,
+        r#"{"dry_run":true,"path":"aaaaaaaaaaaa... (257x 'a')"}"#
+    );
+    assert!(parse_json(&compacted).is_ok());
+
+    // 2. `--explain` adds deeper rule evidence lines.
+    let explained = run_cli(&[
+        "diff",
+        before.to_str().unwrap(),
+        after.to_str().unwrap(),
+        "--explain",
+    ]);
+    assert_eq!(explained.status.code(), Some(1));
+    let explained_stdout = String::from_utf8(explained.stdout).unwrap();
+    assert!(
+        explained_stdout.contains("evidence: newly allowed enum value"),
+        "--explain should include evidence lines:\n{explained_stdout}"
+    );
+
+    // 3. `[DESCRIPTION_DRIFT]` shows actual before/after `-` / `+` text diff.
+    let tmp = TempDir::new("ux");
+    let d1 = tmp.write(
+        "d1.json",
+        r#"{"tools":[{"name":"search","description":"Search docs."}]}"#,
+    );
+    let d2 = tmp.write(
+        "d2.json",
+        r#"{"tools":[{"name":"search","description":"Search project documentation."}]}"#,
+    );
+    let desc_out = run_cli(&["diff", d1.to_str().unwrap(), d2.to_str().unwrap()]);
+    assert_eq!(desc_out.status.code(), Some(0));
+    let desc_stdout = String::from_utf8(desc_out.stdout).unwrap();
+    assert!(desc_stdout.contains("- Search docs."), "{desc_stdout}");
+    assert!(
+        desc_stdout.contains("+ Search project documentation."),
+        "{desc_stdout}"
+    );
+
+    // 4. I/O errors include the failing file path.
+    let missing = tmp.path.join("no-such-catalog.json");
+    let missing_out = run_cli(&["diff", missing.to_str().unwrap(), d1.to_str().unwrap()]);
+    assert_eq!(missing_out.status.code(), Some(2));
+    let missing_err = String::from_utf8(missing_out.stderr).unwrap();
+    assert!(
+        missing_err.contains("I/O error reading") && missing_err.contains("no-such-catalog.json"),
+        "expected path in read I/O error: {missing_err}"
+    );
+
+    // 5. `lock -o` prints a concise confirmation line with exact lockfile SHA-256.
+    let lock_path = tmp.path.join("out.lock");
+    let lock_out = run_cli(&[
+        "lock",
+        d1.to_str().unwrap(),
+        "-o",
+        lock_path.to_str().unwrap(),
+    ]);
+    assert_eq!(lock_out.status.code(), Some(0));
+    let lock_stdout = String::from_utf8(lock_out.stdout).unwrap();
+    let expected_sha = scopedrift::sha256_bytes_hex(&fs::read(&lock_path).unwrap());
+    assert!(
+        lock_stdout.contains("wrote ")
+            && lock_stdout.contains("out.lock")
+            && lock_stdout.contains("1 tool")
+            && lock_stdout.contains(&format!("sha256={expected_sha}")),
+        "unexpected lock confirmation: {lock_stdout}"
+    );
+
+    // 6. NO_COLOR / CLICOLOR=0 / piped output stay ANSI-free while styled renderer
+    //    adds ANSI codes and still sanitizes hostile ESC inside untrusted tool names.
+    let no_color = Command::new(BIN)
+        .env("NO_COLOR", "1")
+        .args(["diff", before.to_str().unwrap(), after.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8(no_color.stdout)
+            .unwrap()
+            .contains('\u{001b}')
+    );
+
+    let hostile_cat = scopedrift::parse_catalog(
+        r#"{"tools":[{"name":"\u001b[31mspoof\u001b[0m","description":"Bad"}]}"#,
+        scopedrift::FormatSelection::Auto,
+    )
+    .unwrap();
+    let empty_cat =
+        scopedrift::parse_catalog(r#"{"tools":[]}"#, scopedrift::FormatSelection::Auto).unwrap();
+    let hostile_report = scopedrift::diff_catalogs(&empty_cat, &hostile_cat);
+    let styled = render_diff_human_styled(
+        "diff",
+        &hostile_report,
+        scopedrift::FailOn::Widening,
+        false,
+        true,
+    );
+    assert!(styled.contains("\x1b[1;31mFAIL\x1b[0m"), "{styled:?}");
+    assert!(styled.contains("\\x1B[31mspoof\\x1B[0m"), "{styled:?}");
+    assert!(render_error_line("boom", true).contains("\x1b[1;31mscopedrift: ERROR\x1b[0m"));
+    assert!(!render_error_line("boom", false).contains('\u{001b}'));
+}

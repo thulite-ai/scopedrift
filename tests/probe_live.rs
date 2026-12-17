@@ -423,4 +423,62 @@ fn urls_outside_plain_http_are_refused() {
     let (out, _) = probe(&["--url", "http://h/", "--", "true"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr(&out).contains("not both"));
+
+    // Neither target given: clear missing-target error (NOT "not both").
+    let (missing, _) = probe(&[]);
+    assert_eq!(missing.status.code(), Some(2));
+    let missing_err = stderr(&missing);
+    assert!(
+        missing_err.contains("requires a target"),
+        "expected missing-target message: {missing_err}"
+    );
+    assert!(
+        !missing_err.contains("not both"),
+        "missing target must not say `not both`: {missing_err}"
+    );
+}
+
+#[test]
+fn twoface_example_collapses_divergences_labels_clients_and_omits_fail_on() {
+    let server =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/twoface/server.py");
+    let (out, _) = probe(&[
+        "--as",
+        "cursor@1.0",
+        "--as",
+        "claude-desktop@1.0",
+        "--repeat",
+        "2",
+        "--",
+        "python3",
+        server.to_str().unwrap(),
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{}", stderr(&out));
+    assert!(stdout.contains("EQUIVOCATION_DETECTED"), "{stdout}");
+    assert_eq!(
+        stdout.matches("--- Divergence:").count(),
+        1,
+        "identical repeated divergences should collapse into one section:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("cursor@1.0 #1 vs claude-desktop@1.0 (#1, #2)"),
+        "expected client-labeled collapsed divergence header:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("--fail-on"),
+        "probe output must not print `--fail-on`:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(r#"witness (verified): {"dry_run":true,"mode":"exec","path":"a"}"#),
+        "expected isolated enum witness:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("(257x 'a')"),
+        "expected compact maxLength witness:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("SUSPICIOUS_DESCRIPTION") && stdout.contains("id_ed25519"),
+        "expected credential exfiltration finding:\n{stdout}"
+    );
 }

@@ -77,12 +77,14 @@ pub fn sign_bytes_ssh(key_path: &Path, namespace: &str, payload: &[u8]) -> Resul
 /// Reads `target_file` once, signs those bytes, and writes `<target_file>.sig`.
 ///
 /// # Errors
-/// Returns [`Error::Usage`] on unsafe argument values, [`Error::Io`] if a file
+/// Returns [`Error::Usage`] on unsafe argument values, [`Error::IoPath`] if a file
 /// cannot be read or written, or [`Error::Signature`] if `ssh-keygen` fails.
 pub fn sign_file_ssh(key_path: &Path, namespace: &str, target_file: &Path) -> Result<()> {
     safe_path_arg(target_file, "target file")?;
-    let signature = sign_bytes_ssh(key_path, namespace, &std::fs::read(target_file)?)?;
-    std::fs::write(signature_path(target_file), signature)?;
+    let bytes = std::fs::read(target_file).map_err(|err| Error::io_read(target_file, err))?;
+    let signature = sign_bytes_ssh(key_path, namespace, &bytes)?;
+    let sig_path = signature_path(target_file);
+    std::fs::write(&sig_path, signature).map_err(|err| Error::io_write(&sig_path, err))?;
     Ok(())
 }
 

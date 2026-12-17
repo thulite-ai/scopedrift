@@ -65,6 +65,20 @@ pub fn synthesize_widening_witness(
     after_root: Option<&JsonValue>,
     finding_path: &str,
 ) -> Option<WideningWitness> {
+    synthesize_widening_witness_for_finding(before_root, after_root, finding_path, None, None)
+}
+
+/// Internal entry point that also accepts the finding's `before`/`after`
+/// value hints (for example, which `required` parameter was dropped or which
+/// `enum` value was added when several change in one diff).
+#[must_use]
+pub(crate) fn synthesize_widening_witness_for_finding(
+    before_root: Option<&JsonValue>,
+    after_root: Option<&JsonValue>,
+    finding_path: &str,
+    before_hint: Option<&str>,
+    after_hint: Option<&str>,
+) -> Option<WideningWitness> {
     let segments = split_path(finding_path)?;
     let (root_segment, rest) = segments.split_first()?;
     if root_segment != "inputSchema" && root_segment != "outputSchema" {
@@ -89,6 +103,18 @@ pub fn synthesize_widening_witness(
         ));
     }
 
+    let before_loosened = if rest.is_empty() {
+        None
+    } else {
+        loosen_single_constraint(
+            &before_schema,
+            &after_schema,
+            &target,
+            before_hint,
+            after_hint,
+        )
+    };
+
     let candidates = if rest.is_empty() {
         // Whole schema removed or root replaced: try one value of each JSON type.
         sample_values()
@@ -105,13 +131,23 @@ pub fn synthesize_widening_witness(
             navigate_schema(&before_schema, &target.steps),
             navigate_schema(&after_schema, &target.steps),
             &target,
+            before_hint,
+            after_hint,
         )
     };
     for (local_val, explanation) in candidates {
-        if let Some(root_val) = embed_in_root(&after_schema, &target.steps, local_val)
-            && let Some(w) =
-                verify_candidate(&before_schema, &after_schema, &root_val, &explanation)
-        {
+        if let Some(root_val) = embed_in_root(
+            Some(&before_schema),
+            &after_schema,
+            &target.steps,
+            local_val,
+        ) && let Some(w) = verify_candidate(
+            &before_schema,
+            &after_schema,
+            before_loosened.as_ref(),
+            &root_val,
+            &explanation,
+        ) {
             return Some(w);
         }
     }
@@ -140,25 +176,169 @@ fn sample_values() -> [JsonValue; 6] {
     ]
 }
 
-/// Accepts a candidate only if both verdicts are definite. The schemas must
-/// already have their references inlined.
+/// Accepts a candidate only if both verdicts are definite (`before` rejects and
+/// `after` accepts) and, when an isolated `before` schema with only the target
+/// constraint loosened is constructible, that loosened schema accepts it too.
+///
+/// The schemas must already have their references inlined.
 fn verify_candidate(
     before_schema: &JsonValue,
     after_schema: &JsonValue,
+    before_loosened: Option<&JsonValue>,
     candidate: &JsonValue,
     explanation: &str,
 ) -> Option<WideningWitness> {
     let before_ok = validate_inlined(candidate, before_schema)?;
     let after_ok = validate_inlined(candidate, after_schema)?;
-    if !before_ok && after_ok {
-        Some(WideningWitness {
-            status: WitnessStatus::Verified,
-            example_json: Some(candidate.to_canonical_json()),
-            explanation: explanation.to_owned(),
-        })
-    } else {
-        None
+    if before_ok || !after_ok {
+        return None;
     }
+    if let Some(loosened) = before_loosened
+        && validate_inlined(candidate, loosened) != Some(true)
+    {
+        return None;
+    }
+    Some(WideningWitness {
+        status: WitnessStatus::Verified,
+        example_json: Some(candidate.to_canonical_json()),
+        explanation: explanation.to_owned(),
+    })
+}
+
+/// Constructs a copy of `before_schema` with only the single constraint named
+/// by `target` loosened to match `after_schema`. Returns `None` when the
+/// single-constraint schema cannot be constructed cleanly.
+fn as_object_mut(val: &mut JsonValue) -> Option<&mut SchemaObject> {
+    match val {
+        JsonValue::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+fn loosen_single_constraint(
+    before_schema: &JsonValue,
+    after_schema: &JsonValue,
+    target: &Target,
+    before_hint: Option<&str>,
+    after_hint: Option<&str>,
+) -> Option<JsonValue> {
+    let mut cloned = before_schema.clone();
+    let before_node = navigate_schema_mut(&mut cloned, &target.steps)?;
+    let before_obj = as_object_mut(before_node)?;
+    let after_node = navigate_schema(after_schema, &target.steps);
+
+    if target.is_property {
+        let after_prop = after_node
+            .and_then(|n| n.get("properties"))
+            .and_then(|p| p.get(&target.keyword));
+        match after_prop {
+            Some(prop_schema) => {
+                let props = as_object_mut(
+                    before_obj
+                        .entry(String::from("properties"))
+                        .or_insert_with(|| JsonValue::Object(BTreeMap::new())),
+                )?;
+                props.insert(target.keyword.clone(), prop_schema.clone());
+            }
+            None => {
+                if let Some(JsonValue::Object(props)) = before_obj.get_mut("properties") {
+                    props.remove(&target.keyword);
+                }
+            }
+        }
+        return Some(cloned);
+    }
+
+    let keyword = target.keyword.as_str();
+    match keyword {
+        "required" => {
+            let mut remaining = extract_required_set(Some(before_obj));
+            if let Some(dropped) = before_hint {
+                remaining.remove(dropped);
+            } else {
+                let after_req = extract_required_set(after_node.and_then(JsonValue::as_object));
+                remaining.retain(|k| after_req.contains(k));
+            }
+            if remaining.is_empty() {
+                before_obj.remove("required");
+            } else {
+                before_obj.insert(
+                    String::from("required"),
+                    JsonValue::Array(remaining.into_iter().map(JsonValue::String).collect()),
+                );
+            }
+            Some(cloned)
+        }
+        "enum" => {
+            if let Some(added_canon) = after_hint
+                && let Some(JsonValue::Array(after_items)) = after_node.and_then(|n| n.get("enum"))
+                && let Some(added_val) = after_items
+                    .iter()
+                    .find(|v| v.to_canonical_json() == added_canon)
+                && let Some(JsonValue::Array(before_items)) = before_obj.get_mut("enum")
+            {
+                before_items.push(added_val.clone());
+                return Some(cloned);
+            }
+            replace_or_remove_keyword(before_obj, after_node, keyword).then_some(cloned)
+        }
+        "maxLength"
+        | "minLength"
+        | "maximum"
+        | "exclusiveMaximum"
+        | "minimum"
+        | "exclusiveMinimum"
+        | "maxItems"
+        | "minItems"
+        | "uniqueItems"
+        | "additionalProperties"
+        | "maxProperties"
+        | "minProperties"
+        | "multipleOf"
+        | "items"
+        | "const"
+        | "type"
+        | "oneOf"
+        | "anyOf"
+        | "allOf" => replace_or_remove_keyword(before_obj, after_node, keyword).then_some(cloned),
+        _ => None,
+    }
+}
+
+fn replace_or_remove_keyword(
+    before_obj: &mut SchemaObject,
+    after_node: Option<&JsonValue>,
+    keyword: &str,
+) -> bool {
+    match after_node {
+        Some(JsonValue::Object(after_obj)) => {
+            if let Some(val) = after_obj.get(keyword) {
+                before_obj.insert(keyword.to_owned(), val.clone());
+            } else {
+                before_obj.remove(keyword);
+            }
+            true
+        }
+        Some(JsonValue::Bool(true)) => {
+            before_obj.remove(keyword);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn navigate_schema_mut<'a>(root: &'a mut JsonValue, steps: &[Step]) -> Option<&'a mut JsonValue> {
+    let mut cur = root;
+    for step in steps {
+        cur = match step {
+            Step::Property(name) => {
+                as_object_mut(as_object_mut(cur)?.get_mut("properties")?)?.get_mut(name)?
+            }
+            Step::Items => as_object_mut(cur)?.get_mut("items")?,
+            Step::AdditionalProperties => as_object_mut(cur)?.get_mut("additionalProperties")?,
+        };
+    }
+    Some(cur)
 }
 
 /// One step from a schema to a subschema that applies to part of the instance.
@@ -225,13 +405,19 @@ fn navigate_schema<'a>(root: &'a JsonValue, steps: &[Step]) -> Option<&'a JsonVa
     Some(cur)
 }
 
-fn embed_in_root(after: &JsonValue, steps: &[Step], leaf_val: JsonValue) -> Option<JsonValue> {
+fn embed_in_root(
+    before: Option<&JsonValue>,
+    after: &JsonValue,
+    steps: &[Step],
+    leaf_val: JsonValue,
+) -> Option<JsonValue> {
     let Some((first, rest)) = steps.split_first() else {
         return Some(leaf_val);
     };
-    let child = navigate_schema(after, std::slice::from_ref(first))?;
-    let nested = embed_in_root(child, rest, leaf_val)?;
-    let mut base = synthesize_valid_value(after, 0)?;
+    let before_child = before.and_then(|b| navigate_schema(b, std::slice::from_ref(first)));
+    let after_child = navigate_schema(after, std::slice::from_ref(first))?;
+    let nested = embed_in_root(before_child, after_child, rest, leaf_val)?;
+    let mut base = synthesize_seed_value(before, after, 0)?;
     match (first, &mut base) {
         (Step::Property(name), JsonValue::Object(map)) => {
             map.insert(name.clone(), nested);
@@ -256,12 +442,14 @@ fn generate_local_candidates(
     before: Option<&JsonValue>,
     after: Option<&JsonValue>,
     target: &Target,
+    before_hint: Option<&str>,
+    after_hint: Option<&str>,
 ) -> Vec<(JsonValue, String)> {
     let mut out = Vec::new();
     let old_obj = before.and_then(JsonValue::as_object);
     let new_obj = after.and_then(JsonValue::as_object);
     if target.is_property {
-        return property_candidates(after, &target.keyword);
+        return property_candidates(before, after, &target.keyword);
     }
     let keyword = target.keyword.as_str();
 
@@ -331,7 +519,7 @@ fn generate_local_candidates(
             if let Some(old_max) = old_obj.and_then(|o| o.get("maxItems")).and_then(as_usize) {
                 let target = old_max.saturating_add(1);
                 if target <= MAX_WITNESS_COLLECTION_LEN
-                    && let Some(arr) = synthesize_array_of_len(after, target)
+                    && let Some(arr) = synthesize_array_of_len(before, after, target)
                 {
                     out.push((
                         arr,
@@ -348,23 +536,27 @@ fn generate_local_candidates(
                 .and_then(as_usize)
                 .unwrap_or(0);
             if new_min <= MAX_WITNESS_COLLECTION_LEN
-                && let Some(arr) = synthesize_array_of_len(after, new_min)
+                && let Some(arr) = synthesize_array_of_len(before, after, new_min)
             {
                 out.push((arr, format!("newly legal shorter array of {new_min} items")));
             }
         }
         "uniqueItems" => {
-            if let Some(item) = after
-                .and_then(JsonValue::as_object)
-                .and_then(|o| o.get("items"))
-                .and_then(|s| synthesize_valid_value(s, 1))
+            let before_item = old_obj.and_then(|o| o.get("items"));
+            let after_item = new_obj.and_then(|o| o.get("items"));
+            if let Some(item) = after_item
+                .and_then(|s| synthesize_seed_value(before_item, s, 1))
                 .or(Some(JsonValue::String(String::from("dup"))))
             {
-                let min_items = new_obj
+                let old_min = old_obj
                     .and_then(|o| o.get("minItems"))
                     .and_then(as_usize)
-                    .unwrap_or(2)
-                    .clamp(2, MAX_WITNESS_COLLECTION_LEN);
+                    .unwrap_or(2);
+                let new_min = new_obj
+                    .and_then(|o| o.get("minItems"))
+                    .and_then(as_usize)
+                    .unwrap_or(2);
+                let min_items = old_min.max(new_min).clamp(2, MAX_WITNESS_COLLECTION_LEN);
                 let arr = vec![item; min_items];
                 out.push((
                     JsonValue::Array(arr),
@@ -373,7 +565,7 @@ fn generate_local_candidates(
             }
         }
         "additionalProperties" => {
-            if let Some(mut base) = after.and_then(|s| synthesize_valid_value(s, 0))
+            if let Some(mut base) = after.and_then(|s| synthesize_seed_value(before, s, 0))
                 && let JsonValue::Object(ref mut map) = base
             {
                 let extra_key = String::from(UNDECLARED_KEY);
@@ -394,8 +586,12 @@ fn generate_local_candidates(
         "required" => {
             let old_req = extract_required_set(old_obj);
             let new_req = extract_required_set(new_obj);
-            for dropped in old_req.difference(&new_req) {
-                if let Some(mut base) = after.and_then(|s| synthesize_valid_value(s, 0))
+            let dropped_list: Vec<&str> = match before_hint {
+                Some(hint) if old_req.contains(hint) && !new_req.contains(hint) => vec![hint],
+                _ => old_req.difference(&new_req).map(String::as_str).collect(),
+            };
+            for dropped in dropped_list {
+                if let Some(mut base) = after.and_then(|s| synthesize_seed_value(before, s, 0))
                     && let JsonValue::Object(ref mut map) = base
                 {
                     map.remove(dropped);
@@ -412,17 +608,42 @@ fn generate_local_candidates(
                 .and_then(as_usize)
                 && old_max < MAX_WITNESS_COLLECTION_LEN
                 && let Some(JsonValue::Object(mut map)) =
-                    after.and_then(|s| synthesize_valid_value(s, 0))
+                    after.and_then(|s| synthesize_seed_value(before, s, 0))
             {
-                let mut idx = 0usize;
-                while map.len() <= old_max {
-                    map.entry(format!("p{idx}"))
-                        .or_insert(JsonValue::Bool(true));
-                    idx += 1;
-                }
+                fill_object_to_len(&mut map, old_max + 1, old_obj, new_obj, 0);
                 out.push((
                     JsonValue::Object(map),
                     format!("newly legal object with more than {old_max} properties"),
+                ));
+            }
+        }
+        "minProperties" => {
+            let new_min = new_obj
+                .and_then(|o| o.get("minProperties"))
+                .and_then(as_usize)
+                .unwrap_or(0);
+            if new_min <= MAX_WITNESS_COLLECTION_LEN
+                && let Some(JsonValue::Object(mut map)) =
+                    after.and_then(|s| synthesize_seed_value(before, s, 0))
+            {
+                // Shrink non-required keys down to `new_min` if `before` required extra filler.
+                let keep = extract_required_set(old_obj)
+                    .union(&extract_required_set(new_obj))
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                let removable: Vec<String> =
+                    map.keys().filter(|k| !keep.contains(*k)).cloned().collect();
+                for k in removable {
+                    if map.len() <= new_min {
+                        break;
+                    }
+                    map.remove(&k);
+                }
+                out.push((
+                    JsonValue::Object(map),
+                    format!(
+                        "newly legal object with fewer properties (new minProperties={new_min})"
+                    ),
                 ));
             }
         }
@@ -449,12 +670,22 @@ fn generate_local_candidates(
                     .and_then(JsonValue::as_array)
                     .map(|arr| arr.iter().map(JsonValue::to_canonical_json).collect())
                     .unwrap_or_default();
-                for item in new_items {
-                    if !old_set.contains(&item.to_canonical_json()) {
-                        out.push((
-                            item.clone(),
-                            format!("newly allowed enum value {}", item.to_canonical_json()),
-                        ));
+                if let Some(target_canon) = after_hint
+                    && let Some(item) = new_items
+                        .iter()
+                        .find(|item| item.to_canonical_json() == target_canon)
+                    && !old_set.contains(target_canon)
+                {
+                    out.push((
+                        item.clone(),
+                        format!("newly allowed enum value {target_canon}"),
+                    ));
+                } else {
+                    for item in new_items {
+                        let canon = item.to_canonical_json();
+                        if !old_set.contains(&canon) {
+                            out.push((item.clone(), format!("newly allowed enum value {canon}")));
+                        }
                     }
                 }
             } else {
@@ -527,12 +758,12 @@ fn generate_local_candidates(
                     }
                 }
             }
-            if let Some(val) = after.and_then(|s| synthesize_valid_value(s, 0)) {
+            if let Some(val) = after.and_then(|s| synthesize_seed_value(before, s, 0)) {
                 out.push((val, format!("input accepted after `{keyword}` relaxation")));
             }
         }
         _ => {
-            if let Some(val) = after.and_then(|s| synthesize_valid_value(s, 0)) {
+            if let Some(val) = after.and_then(|s| synthesize_seed_value(before, s, 0)) {
                 out.push((val, format!("input accepted after `{keyword}` relaxation")));
             }
         }
@@ -592,8 +823,13 @@ fn one_of_candidates(before: Option<&JsonValue>, after: Option<&JsonValue>) -> V
 
 /// Candidates for a property that was added, or whose constraints were dropped
 /// while its key stayed legal.
-fn property_candidates(after: Option<&JsonValue>, name: &str) -> Vec<(JsonValue, String)> {
-    let Some(JsonValue::Object(base)) = after.and_then(|s| synthesize_valid_value(s, 0)) else {
+fn property_candidates(
+    before: Option<&JsonValue>,
+    after: Option<&JsonValue>,
+    name: &str,
+) -> Vec<(JsonValue, String)> {
+    let Some(JsonValue::Object(base)) = after.and_then(|s| synthesize_seed_value(before, s, 0))
+    else {
         return Vec::new();
     };
     let declared = after
@@ -631,14 +867,25 @@ fn extract_required_set(obj: Option<&BTreeMap<String, JsonValue>>) -> BTreeSet<S
         .unwrap_or_default()
 }
 
-fn synthesize_array_of_len(schema: Option<&JsonValue>, len: usize) -> Option<JsonValue> {
-    let item_schema = schema
+fn synthesize_array_of_len(
+    before: Option<&JsonValue>,
+    after: Option<&JsonValue>,
+    len: usize,
+) -> Option<JsonValue> {
+    let before_item = before
         .and_then(JsonValue::as_object)
         .and_then(|o| o.get("items"));
-    let unique = schema
+    let item_schema = after
+        .and_then(JsonValue::as_object)
+        .and_then(|o| o.get("items"));
+    let unique = after
         .and_then(JsonValue::as_object)
         .and_then(|o| o.get("uniqueItems"))
-        == Some(&JsonValue::Bool(true));
+        == Some(&JsonValue::Bool(true))
+        || before
+            .and_then(JsonValue::as_object)
+            .and_then(|o| o.get("uniqueItems"))
+            == Some(&JsonValue::Bool(true));
     let mut items = Vec::with_capacity(len);
     for idx in 0..len {
         let val = if unique {
@@ -649,13 +896,178 @@ fn synthesize_array_of_len(schema: Option<&JsonValue>, len: usize) -> Option<Jso
                 _ => JsonValue::String(format!("item_{idx}")),
             }
         } else if let Some(is) = item_schema {
-            synthesize_valid_value(is, 1)?
+            synthesize_seed_value(before_item, is, 1)?
         } else {
             JsonValue::Number(JsonNumber::Int(i128::try_from(idx).ok()?))
         };
         items.push(val);
     }
     Some(JsonValue::Array(items))
+}
+
+fn primary_type_of(obj: &SchemaObject) -> Option<&str> {
+    match obj.get("type") {
+        Some(JsonValue::String(s)) => Some(s.as_str()),
+        Some(JsonValue::Array(arr)) => arr.first().and_then(JsonValue::as_str),
+        _ => {
+            if obj.contains_key("properties")
+                || obj.contains_key("required")
+                || obj.contains_key("additionalProperties")
+                || obj.contains_key("minProperties")
+                || obj.contains_key("maxProperties")
+            {
+                Some("object")
+            } else if obj.contains_key("items") {
+                Some("array")
+            } else {
+                Some("string")
+            }
+        }
+    }
+}
+
+/// Synthesizes a baseline value intended to satisfy all *unchanged* constraints
+/// of `before` while remaining accepted by `after`.
+///
+/// For objects, this seeds keys from `before`'s `required` list (in addition to
+/// `after`'s `required` list) so that sibling widenings (like `enum`,
+/// `maxLength`, or `additionalProperties`) are never rejected by `before` merely
+/// because another property was dropped from `required` in the same diff.
+fn synthesize_seed_value(
+    before: Option<&JsonValue>,
+    after: &JsonValue,
+    depth: usize,
+) -> Option<JsonValue> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return None;
+    }
+    let Some(before_schema) = before else {
+        return synthesize_valid_value(after, depth);
+    };
+    if let Some(after_obj) = after.as_object()
+        && primary_type_of(after_obj) == Some("object")
+        && after_obj.get("const").is_none()
+        && after_obj.get("enum").is_none()
+    {
+        let before_obj = before_schema.as_object();
+        let before_req = extract_required_set(before_obj);
+        let after_req = extract_required_set(Some(after_obj));
+        let before_props = before_obj
+            .and_then(|o| o.get("properties"))
+            .and_then(JsonValue::as_object);
+        let after_props = after_obj.get("properties").and_then(JsonValue::as_object);
+        let after_forbids_extra =
+            after_obj.get("additionalProperties") == Some(&JsonValue::Bool(false));
+
+        let mut keys = after_req;
+        for key in before_req {
+            let allowed_in_after =
+                !after_forbids_extra || after_props.is_some_and(|p| p.contains_key(&key));
+            if allowed_in_after {
+                keys.insert(key);
+            }
+        }
+
+        let mut map = BTreeMap::new();
+        for key in keys {
+            let b_prop = before_props.and_then(|p| p.get(&key));
+            let a_prop = after_props.and_then(|p| p.get(&key)).or_else(|| {
+                after_obj
+                    .get("additionalProperties")
+                    .filter(|v| v.as_object().is_some())
+            });
+            let val = match (b_prop, a_prop) {
+                (b, Some(a)) => synthesize_seed_value(b, a, depth + 1),
+                (Some(b), None) => synthesize_valid_value(b, depth + 1),
+                (None, None) => Some(JsonValue::String(String::from("x"))),
+            }
+            .unwrap_or_else(|| JsonValue::String(String::from("x")));
+            map.insert(key, val);
+        }
+
+        let b_min = before_obj
+            .and_then(|o| o.get("minProperties"))
+            .and_then(as_usize)
+            .unwrap_or(0);
+        let a_min = after_obj
+            .get("minProperties")
+            .and_then(as_usize)
+            .unwrap_or(0);
+        let min_props = b_min.max(a_min);
+        if min_props <= MAX_WITNESS_COLLECTION_LEN && map.len() < min_props {
+            fill_object_to_len(&mut map, min_props, before_obj, Some(after_obj), depth);
+        }
+        return Some(JsonValue::Object(map));
+    }
+
+    // Non-object schemas: prefer a value that satisfies both `before` and `after`.
+    if let Some(v) = synthesize_valid_value(before_schema, depth)
+        && validate_inlined(&v, after) == Some(true)
+    {
+        return Some(v);
+    }
+    if let Some(v) = synthesize_valid_value(after, depth)
+        && validate_inlined(&v, before_schema) == Some(true)
+    {
+        return Some(v);
+    }
+    if let Some(JsonValue::Array(items)) = before_schema.get("enum") {
+        for item in items.iter().take(MAX_WITNESS_COLLECTION_LEN) {
+            if validate_inlined(item, after) == Some(true)
+                && validate_inlined(item, before_schema) == Some(true)
+            {
+                return Some(item.clone());
+            }
+        }
+    }
+    synthesize_valid_value(after, depth)
+}
+
+/// Adds properties to `map` until it has at least `target_len` entries,
+/// preferring keys already declared in `before`/`after` so `additionalProperties: false`
+/// is not violated unnecessarily.
+fn fill_object_to_len(
+    map: &mut BTreeMap<String, JsonValue>,
+    target_len: usize,
+    before_obj: Option<&SchemaObject>,
+    after_obj: Option<&SchemaObject>,
+    depth: usize,
+) {
+    let before_props = before_obj
+        .and_then(|o| o.get("properties"))
+        .and_then(JsonValue::as_object);
+    let after_props = after_obj
+        .and_then(|o| o.get("properties"))
+        .and_then(JsonValue::as_object);
+    let after_forbids_extra =
+        after_obj.and_then(|o| o.get("additionalProperties")) == Some(&JsonValue::Bool(false));
+
+    if let Some(props) = before_props {
+        for (k, b_sub) in props {
+            if map.len() >= target_len {
+                return;
+            }
+            if map.contains_key(k) {
+                continue;
+            }
+            if after_forbids_extra && after_props.is_none_or(|p| !p.contains_key(k)) {
+                continue;
+            }
+            let val = match after_props.and_then(|p| p.get(k)) {
+                Some(a_sub) => synthesize_seed_value(Some(b_sub), a_sub, depth + 1),
+                None => synthesize_valid_value(b_sub, depth + 1),
+            };
+            if let Some(val) = val {
+                map.insert(k.clone(), val);
+            }
+        }
+    }
+    let mut idx = 0usize;
+    while map.len() < target_len {
+        let k = format!("p{idx}");
+        idx += 1;
+        map.entry(k).or_insert(JsonValue::Bool(true));
+    }
 }
 
 fn synthesize_valid_value(schema: &JsonValue, depth: usize) -> Option<JsonValue> {
@@ -685,21 +1097,7 @@ fn synthesize_valid_value(schema: &JsonValue, depth: usize) -> Option<JsonValue>
         }
     }
 
-    let primary_type = match obj.get("type") {
-        Some(JsonValue::String(s)) => Some(s.as_str()),
-        Some(JsonValue::Array(arr)) => arr.first().and_then(JsonValue::as_str),
-        _ => {
-            if obj.contains_key("properties") || obj.contains_key("required") {
-                Some("object")
-            } else if obj.contains_key("items") {
-                Some("array")
-            } else {
-                Some("string")
-            }
-        }
-    };
-
-    match primary_type {
+    match primary_type_of(obj) {
         Some("object") => {
             let mut map = BTreeMap::new();
             let req = extract_required_set(Some(obj));
@@ -713,13 +1111,9 @@ fn synthesize_valid_value(schema: &JsonValue, depth: usize) -> Option<JsonValue>
             }
             if let Some(min_props) = obj.get("minProperties").and_then(as_usize)
                 && min_props <= MAX_WITNESS_COLLECTION_LEN
+                && map.len() < min_props
             {
-                let mut idx = 0usize;
-                while map.len() < min_props {
-                    let k = format!("p{idx}");
-                    idx += 1;
-                    map.entry(k).or_insert(JsonValue::Bool(true));
-                }
+                fill_object_to_len(&mut map, min_props, Some(obj), Some(obj), depth);
             }
             Some(JsonValue::Object(map))
         }
@@ -741,7 +1135,7 @@ fn synthesize_valid_value(schema: &JsonValue, depth: usize) -> Option<JsonValue>
             if min_items > MAX_WITNESS_COLLECTION_LEN {
                 return None;
             }
-            synthesize_array_of_len(Some(schema), min_items)
+            synthesize_array_of_len(None, Some(schema), min_items)
         }
         _ => Some(JsonValue::Null),
     }

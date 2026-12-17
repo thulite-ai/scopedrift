@@ -4,24 +4,127 @@ use std::fmt::Write as _;
 
 use crate::cross::{FleetFinding, FleetReport};
 use crate::diff::{DiffReport, FailOn, Finding, FindingKind, Severity, StaleWaiver};
-use crate::json::{is_display_hazard, write_json_string_visible};
+use crate::json::{JsonValue, is_display_hazard, parse_json, write_json_string_visible};
 use crate::lockfile::{LOCKFILE_FORMAT, Lockfile};
 use crate::model::InputFormat;
-use crate::probe::{PROBE_NON_CLAIMS, ProbeReport};
+use crate::probe::{EquivocationDelta, PROBE_NON_CLAIMS, ProbeReport};
 use crate::sign::sha256_bytes_hex;
 use crate::witness::{WideningWitness, WitnessStatus};
 
 /// Crate version embedded in JSON, SARIF, and evidence reports.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Renders a human-readable summary and finding list for a [`DiffReport`].
+/// Maximum string character length rendered verbatim inside a human-readable
+/// witness JSON preview before compacting with an explicit length annotation.
+const MAX_DISPLAY_STR_CHARS: usize = 64;
+/// Maximum array element count rendered verbatim inside a human-readable
+/// witness JSON preview.
+const MAX_DISPLAY_ARRAY_ITEMS: usize = 8;
+/// Maximum object key count rendered verbatim inside a human-readable witness
+/// JSON preview.
+const MAX_DISPLAY_OBJECT_KEYS: usize = 16;
+/// Maximum description length rendered verbatim before focusing on the changed
+/// excerpt in human-readable text diffs.
+const MAX_DISPLAY_DESC_CHARS: usize = 200;
+
+/// Returns `true` when ANSI color should be emitted for a stream whose TTY
+/// status is `is_tty`, honoring `NO_COLOR`, `CLICOLOR=0`, and `TERM=dumb`.
 #[must_use]
-pub fn render_diff_human(command: &str, report: &DiffReport, fail_on: FailOn) -> String {
-    render_diff_human_with_explain(command, report, fail_on, false)
+pub fn should_use_color(is_tty: bool) -> bool {
+    if !is_tty {
+        return false;
+    }
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    if std::env::var_os("CLICOLOR").is_some_and(|v| v == "0") {
+        return false;
+    }
+    if std::env::var_os("TERM").is_some_and(|v| v == "dumb") {
+        return false;
+    }
+    true
 }
 
-/// Renders a human-readable summary and finding list, optionally printing
-/// constructive widening witnesses (`explain = true`).
+/// Formats a sanitized CLI error line for stderr, optionally with ANSI styling.
+#[must_use]
+pub fn render_error_line(message: &str, color: bool) -> String {
+    let text = sanitize_terminal(message);
+    if color {
+        format!("\x1b[1;31mscopedrift: ERROR\x1b[0m {text}")
+    } else {
+        format!("scopedrift: {text}")
+    }
+}
+
+struct Palette {
+    color: bool,
+}
+
+impl Palette {
+    const fn new(color: bool) -> Self {
+        Self { color }
+    }
+
+    fn paint(&self, code: &str, text: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_owned()
+        }
+    }
+
+    fn bold(&self, text: &str) -> String {
+        self.paint("1", text)
+    }
+
+    fn dim(&self, text: &str) -> String {
+        self.paint("2", text)
+    }
+
+    fn red_bold(&self, text: &str) -> String {
+        self.paint("1;31", text)
+    }
+
+    fn green_bold(&self, text: &str) -> String {
+        self.paint("1;32", text)
+    }
+
+    fn yellow_bold(&self, text: &str) -> String {
+        self.paint("1;33", text)
+    }
+
+    fn cyan_bold(&self, text: &str) -> String {
+        self.paint("1;36", text)
+    }
+
+    fn red(&self, text: &str) -> String {
+        self.paint("31", text)
+    }
+
+    fn green(&self, text: &str) -> String {
+        self.paint("32", text)
+    }
+
+    fn yellow(&self, text: &str) -> String {
+        self.paint("33", text)
+    }
+
+    fn cyan(&self, text: &str) -> String {
+        self.paint("36", text)
+    }
+}
+
+/// Renders a human-readable summary and finding list for a [`DiffReport`],
+/// including core verified widening witnesses without ANSI color.
+#[must_use]
+pub fn render_diff_human(command: &str, report: &DiffReport, fail_on: FailOn) -> String {
+    render_diff_human_styled(command, report, fail_on, false, false)
+}
+
+/// Renders a human-readable summary and finding list without ANSI color,
+/// optionally printing deeper witness evidence and undecided diagnostics
+/// (`explain = true`).
 #[must_use]
 pub fn render_diff_human_with_explain(
     command: &str,
@@ -29,55 +132,90 @@ pub fn render_diff_human_with_explain(
     fail_on: FailOn,
     explain: bool,
 ) -> String {
+    render_diff_human_styled(command, report, fail_on, explain, false)
+}
+
+/// Renders a human-readable summary and finding list for a [`DiffReport`] with
+/// optional `--explain` detail and optional TTY ANSI styling.
+#[must_use]
+pub fn render_diff_human_styled(
+    command: &str,
+    report: &DiffReport,
+    fail_on: FailOn,
+    explain: bool,
+    color: bool,
+) -> String {
     let mut out = String::new();
-    let summary = report.summary();
+    let pal = Palette::new(color);
     let violated = report.has_violation(fail_on);
-    let status = if report.is_unchanged() && command != "check-attenuation" {
-        "UNCHANGED"
+    let (status_raw, status_styled) = if report.is_unchanged() && command != "check-attenuation" {
+        ("UNCHANGED", pal.green_bold("UNCHANGED"))
     } else if violated {
-        "FAIL"
+        ("FAIL", pal.red_bold("FAIL"))
     } else {
-        "PASS"
+        ("PASS", pal.green_bold("PASS"))
     };
+    let _ = status_raw;
 
     let (left, right) = if command == "check-attenuation" {
-        let _ = writeln!(out, "scopedrift check-attenuation: {status}");
+        let _ = writeln!(out, "scopedrift check-attenuation: {status_styled}");
         ("parent", "child")
     } else {
         let _ = writeln!(
             out,
-            "scopedrift {}: {status} (policy: --fail-on {fail_on})",
-            sanitize_terminal(command)
+            "scopedrift {}: {status_styled} {}",
+            sanitize_terminal(command),
+            pal.dim(&format!("(policy: --fail-on {fail_on})"))
         );
         ("before", "after")
     };
-    let unit = |fmt| {
-        if fmt == InputFormat::A2a {
-            "skills"
-        } else {
-            "tools"
-        }
+    write_diff_body(&mut out, report, left, right, explain, &pal);
+    out
+}
+
+fn format_count(count: usize, fmt: InputFormat) -> String {
+    let (singular, plural) = if fmt == InputFormat::A2a {
+        ("skill", "skills")
+    } else {
+        ("tool", "tools")
     };
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+fn write_diff_body(
+    out: &mut String,
+    report: &DiffReport,
+    left_label: &str,
+    right_label: &str,
+    explain: bool,
+    pal: &Palette,
+) {
+    let summary = report.summary();
+    let left_key = format!("{left_label}:");
+    let right_key = format!("{right_label}:");
+    let width = left_key.len().max(right_key.len());
     let _ = writeln!(
         out,
-        "  {left}: {} ({} {}) sha256={}",
+        "  {left_key:<width$} {} ({}) {}",
         report.before_format,
-        report.before_tool_count,
-        unit(report.before_format),
-        report.before_catalog_sha256
+        format_count(report.before_tool_count, report.before_format),
+        pal.dim(&format!("sha256={}", report.before_catalog_sha256))
     );
     let _ = writeln!(
         out,
-        "  {right}:  {} ({} {}) sha256={}",
+        "  {right_key:<width$} {} ({}) {}",
         report.after_format,
-        report.after_tool_count,
-        unit(report.after_format),
-        report.after_catalog_sha256
+        format_count(report.after_tool_count, report.after_format),
+        pal.dim(&format!("sha256={}", report.after_catalog_sha256))
     );
 
     if report.findings.is_empty() {
         out.push_str("\nNo drift detected.\n");
-        return out;
+        return;
     }
 
     let _ = writeln!(
@@ -93,11 +231,10 @@ pub fn render_diff_human_with_explain(
         summary.narrowed,
         summary.changed_neutral
     );
-    out.push('\n');
 
-    for finding in &report.findings {
-        write_human_finding(&mut out, finding, explain);
-    }
+    let is_a2a =
+        report.before_format == InputFormat::A2a || report.after_format == InputFormat::A2a;
+    write_grouped_findings(out, &report.findings, is_a2a, explain, pal);
 
     if !report.stale_waivers.is_empty() {
         out.push_str("\nRefused waivers (after_sha256 mismatch):\n");
@@ -105,7 +242,8 @@ pub fn render_diff_human_with_explain(
             let actual = stale.actual_sha256.as_deref().unwrap_or("<removed>");
             let _ = writeln!(
                 out,
-                "  - [REFUSED] {} ({}): expected after_sha256={}, actual={} (reason: {})",
+                "  - {} {} ({}): expected after_sha256={}, actual={} (reason: {})",
+                pal.red_bold("[REFUSED]"),
                 sanitize_terminal(&stale.tool),
                 stale.finding_kind,
                 sanitize_terminal(&stale.expected_sha256),
@@ -114,71 +252,309 @@ pub fn render_diff_human_with_explain(
             );
         }
     }
-
-    out
 }
 
-fn write_human_finding(out: &mut String, f: &Finding, explain: bool) {
-    let heuristic_tag = if f.heuristic { " [heuristic]" } else { "" };
-    let waived_tag = if f.waived { " [WAIVED]" } else { "" };
+fn write_grouped_findings(
+    out: &mut String,
+    findings: &[Finding],
+    is_a2a: bool,
+    explain: bool,
+    pal: &Palette,
+) {
+    let mut idx = 0usize;
+    while let Some(first) = findings.get(idx) {
+        let tool = first.tool.as_str();
+        let mut end = idx + 1;
+        while findings.get(end).is_some_and(|f| f.tool == tool) {
+            end += 1;
+        }
+        let group = findings.get(idx..end).unwrap_or(&[]);
+        out.push('\n');
+        write_tool_header(out, tool, group, is_a2a, pal);
+        for finding in group {
+            write_human_finding(out, finding, explain, pal);
+        }
+        idx = end;
+    }
+}
+
+fn write_tool_header(out: &mut String, tool: &str, group: &[Finding], is_a2a: bool, pal: &Palette) {
+    let entity = if is_a2a {
+        if tool == "@agent" { "agent" } else { "skill" }
+    } else {
+        "tool"
+    };
+    let clean_tool = sanitize_terminal(tool);
+    let after_sha = group.iter().find_map(|f| f.after_sha256.as_deref());
+    if let Some(sha) = after_sha {
+        let meta = format!("(after_sha256: {})", sanitize_terminal(sha));
+        let _ = writeln!(out, "{entity} {} {}", pal.bold(&clean_tool), pal.dim(&meta));
+    } else if group
+        .iter()
+        .all(|f| f.kind == FindingKind::Narrowed && f.path == "tool")
+    {
+        let _ = writeln!(
+            out,
+            "{entity} {} {}",
+            pal.bold(&clean_tool),
+            pal.dim("(removed)")
+        );
+    } else {
+        let _ = writeln!(out, "{entity} {}", pal.bold(&clean_tool));
+    }
+}
+
+fn write_human_finding(out: &mut String, f: &Finding, explain: bool, pal: &Palette) {
+    let kind_bracket = format!("[{}]", f.kind);
+    let sev_paren = format!("({})", f.severity);
+    let (kind_str, sev_str) = if f.waived {
+        (pal.dim(&kind_bracket), pal.dim(&sev_paren))
+    } else {
+        match f.severity {
+            Severity::High => (pal.red_bold(&kind_bracket), pal.red(&sev_paren)),
+            Severity::Medium => (pal.yellow_bold(&kind_bracket), pal.yellow(&sev_paren)),
+            Severity::Info => (pal.cyan(&kind_bracket), pal.dim(&sev_paren)),
+        }
+    };
+    let heuristic_tag = if f.heuristic {
+        format!(" {}", pal.yellow("[heuristic]"))
+    } else {
+        String::new()
+    };
+    let waived_tag = if f.waived {
+        format!(" {}", pal.green("[WAIVED]"))
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "[{kind}] ({sev}){heuristic_tag}{waived_tag} {tool} @ {field_path}: {msg}",
-        kind = f.kind,
-        sev = f.severity,
-        tool = sanitize_terminal(&f.tool),
+        "  {kind_str} {sev_str}{heuristic_tag}{waived_tag} {field_path}: {msg}",
         field_path = sanitize_terminal(&f.path),
         msg = sanitize_terminal(&f.message)
     );
-    if explain && let Some(w) = &f.witness {
-        write_human_witness(out, w);
+    if f.kind == FindingKind::DescriptionDrift
+        || (explain && f.kind == FindingKind::SuspiciousDescription)
+    {
+        write_text_diff(out, f.before.as_deref(), f.after.as_deref(), pal);
+    }
+    if let Some(w) = &f.witness {
+        write_human_witness(out, w, explain, pal);
     }
     if let Some(reason) = &f.waiver_reason {
-        let _ = writeln!(out, "  waiver: {}", sanitize_terminal(reason));
-    }
-    if let Some(sha) = &f.after_sha256
-        && !f.waived
-        && matches!(
-            f.kind,
-            FindingKind::CapabilityWidened
-                | FindingKind::SchemaWidened
-                | FindingKind::SuspiciousDescription
-        )
-    {
-        let _ = writeln!(out, "  after_sha256: {}", sanitize_terminal(sha));
+        let _ = writeln!(out, "    waiver: {}", sanitize_terminal(reason));
     }
 }
 
-fn write_human_witness(out: &mut String, w: &WideningWitness) {
+fn write_text_diff(out: &mut String, before: Option<&str>, after: Option<&str>, pal: &Palette) {
+    match (before, after) {
+        (Some(old), Some(new)) => {
+            let (old_excerpt, new_excerpt) = diff_excerpts(old, new);
+            let old_line = format!("- {}", sanitize_terminal(&old_excerpt));
+            let new_line = format!("+ {}", sanitize_terminal(&new_excerpt));
+            let _ = writeln!(out, "    {}", pal.red(&old_line));
+            let _ = writeln!(out, "    {}", pal.green(&new_line));
+        }
+        (Some(old), None) => {
+            let old_line = format!("- {}", sanitize_terminal(&clamp_excerpt(old)));
+            let _ = writeln!(out, "    {}", pal.red(&old_line));
+        }
+        (None, Some(new)) => {
+            let new_line = format!("+ {}", sanitize_terminal(&clamp_excerpt(new)));
+            let _ = writeln!(out, "    {}", pal.green(&new_line));
+        }
+        (None, None) => {}
+    }
+}
+
+fn clamp_excerpt(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= MAX_DISPLAY_DESC_CHARS {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(MAX_DISPLAY_DESC_CHARS).collect();
+    format!("{head}... ({count} chars)")
+}
+
+fn diff_excerpts(old: &str, new: &str) -> (String, String) {
+    let old_chars: Vec<char> = old.chars().collect();
+    let new_chars: Vec<char> = new.chars().collect();
+    if old_chars.len() <= MAX_DISPLAY_DESC_CHARS && new_chars.len() <= MAX_DISPLAY_DESC_CHARS {
+        return (old.to_owned(), new.to_owned());
+    }
+    let prefix = old_chars
+        .iter()
+        .zip(&new_chars)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_rem = old_chars.len().saturating_sub(prefix);
+    let new_rem = new_chars.len().saturating_sub(prefix);
+    let suffix = old_chars
+        .iter()
+        .rev()
+        .zip(new_chars.iter().rev())
+        .take(old_rem.min(new_rem))
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    (
+        slice_window(&old_chars, prefix, old_chars.len().saturating_sub(suffix)),
+        slice_window(&new_chars, prefix, new_chars.len().saturating_sub(suffix)),
+    )
+}
+
+fn slice_window(chars: &[char], change_start: usize, change_end: usize) -> String {
+    const CONTEXT: usize = 24;
+    const MAX_CORE: usize = 160;
+
+    let win_start = change_start.saturating_sub(CONTEXT);
+    let core_end = change_end.min(change_start.saturating_add(MAX_CORE));
+    let win_end = core_end.saturating_add(CONTEXT).min(chars.len());
+    let mut out = String::new();
+    if win_start > 0 {
+        out.push_str("...");
+    }
+    if let Some(slice) = chars.get(win_start..win_end) {
+        out.extend(slice);
+    }
+    if win_end < chars.len() {
+        out.push_str("...");
+    }
+    out
+}
+
+fn write_human_witness(out: &mut String, w: &WideningWitness, explain: bool, pal: &Palette) {
     match w.status {
         WitnessStatus::Verified => {
             if let Some(example) = &w.example_json {
-                let compact = compact_display_json(example, 160);
+                let compact = compact_display_json(example);
                 let _ = writeln!(
                     out,
-                    "  witness (verified): {}  <- REJECTED by before, ACCEPTED by after",
-                    sanitize_terminal(&compact)
+                    "    {} {}  {}",
+                    pal.cyan_bold("witness (verified):"),
+                    pal.cyan(&sanitize_terminal(&compact)),
+                    pal.dim("<- REJECTED by before, ACCEPTED by after")
                 );
             }
-            let _ = writeln!(out, "  evidence: {}", sanitize_terminal(&w.explanation));
+            if explain {
+                let _ = writeln!(
+                    out,
+                    "    {}",
+                    pal.dim(&format!("evidence: {}", sanitize_terminal(&w.explanation)))
+                );
+            }
         }
         WitnessStatus::Undecided => {
-            let _ = writeln!(
-                out,
-                "  witness (undecided): {}",
-                sanitize_terminal(&w.explanation)
-            );
+            if explain {
+                let _ = writeln!(
+                    out,
+                    "    {} {}",
+                    pal.yellow("witness (undecided):"),
+                    sanitize_terminal(&w.explanation)
+                );
+            }
         }
     }
 }
 
-fn compact_display_json(raw: &str, max_chars: usize) -> String {
-    let count = raw.chars().count();
-    if count <= max_chars {
-        return raw.to_owned();
+/// Formats a canonical witness JSON string for terminal and SARIF display
+/// without ever truncating mid-JSON.
+///
+/// String values longer than 64 characters are replaced inside valid JSON with
+/// a concise preview and explicit length annotation (for example,
+/// `"aaaaaaaaaaaa... (257x 'a')"`), and oversized arrays/objects are similarly
+/// summarized while keeping syntactically valid JSON structure.
+#[must_use]
+pub fn compact_display_json(raw: &str) -> String {
+    let Ok(value) = parse_json(raw) else {
+        return sanitize_terminal(raw);
+    };
+    let mut out = String::new();
+    write_compact_json_value(&mut out, &value);
+    out
+}
+
+fn write_compact_json_value(out: &mut String, value: &JsonValue) {
+    match value {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {
+            out.push_str(&value.to_canonical_json());
+        }
+        JsonValue::String(s) => {
+            let count = s.chars().count();
+            if count <= MAX_DISPLAY_STR_CHARS {
+                write_json_string_visible(s, out);
+            } else if let Some(first) = s.chars().next()
+                && s.chars().all(|c| c == first)
+                && first.is_ascii_graphic()
+                && !matches!(first, '"' | '\'' | '\\')
+            {
+                let preview: String = std::iter::repeat_n(first, 12).collect();
+                let summary = format!("{preview}... ({count}x '{first}')");
+                write_json_string_visible(&summary, out);
+            } else {
+                let preview: String = s.chars().take(32).collect();
+                let summary = format!("{preview}... ({count} chars)");
+                write_json_string_visible(&summary, out);
+            }
+        }
+        JsonValue::Array(items) => {
+            out.push('[');
+            if items.len() <= MAX_DISPLAY_ARRAY_ITEMS {
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_compact_json_value(out, item);
+                }
+            } else {
+                let all_same = items
+                    .first()
+                    .is_some_and(|first| items.iter().all(|other| other == first));
+                let keep = if all_same { 2 } else { 3 };
+                for (idx, item) in items.iter().take(keep).enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_compact_json_value(out, item);
+                }
+                out.push(',');
+                let note = if all_same {
+                    format!("... ({} identical items)", items.len())
+                } else {
+                    format!("... ({} items total)", items.len())
+                };
+                write_json_string_visible(&note, out);
+            }
+            out.push(']');
+        }
+        JsonValue::Object(map) => {
+            out.push('{');
+            if map.len() <= MAX_DISPLAY_OBJECT_KEYS {
+                for (idx, (k, v)) in map.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_json_string_visible(k, out);
+                    out.push(':');
+                    write_compact_json_value(out, v);
+                }
+            } else {
+                for (idx, (k, v)) in map.iter().take(8).enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_json_string_visible(k, out);
+                    out.push(':');
+                    write_compact_json_value(out, v);
+                }
+                out.push(',');
+                write_json_string_visible("...", out);
+                out.push(':');
+                let note = format!("({} keys total)", map.len());
+                write_json_string_visible(&note, out);
+            }
+            out.push('}');
+        }
     }
-    let prefix: String = raw.chars().take(max_chars).collect();
-    format!("{prefix}... ({count} chars total)")
 }
 
 /// Escapes ASCII control characters (`< 0x20` and `0x7F`, including `\x1B` ANSI
@@ -436,11 +812,7 @@ pub fn render_diff_sarif(
             if let Some(w) = &f.witness
                 && let Some(ex) = &w.example_json
             {
-                let _ = write!(
-                    text,
-                    " | verified witness: {}",
-                    compact_display_json(ex, 160)
-                );
+                let _ = write!(text, " | verified witness: {}", compact_display_json(ex));
             }
             out.push_str("        {\n");
             write_kv_str(&mut out, 10, "ruleId", f.kind.as_str(), true);
@@ -514,20 +886,31 @@ pub fn render_error_sarif(command: &str, error_message: &str) -> String {
     out
 }
 
-/// Renders a human-readable report for `scopedrift probe`.
+/// Renders a human-readable report for `scopedrift probe` without ANSI color.
 #[must_use]
 pub fn render_probe_human(report: &ProbeReport, explain: bool) -> String {
+    render_probe_human_styled(report, explain, false)
+}
+
+/// Renders a human-readable report for `scopedrift probe`, collapsing identical
+/// repeated divergences and labeling each side by client identity.
+#[must_use]
+pub fn render_probe_human_styled(report: &ProbeReport, explain: bool, color: bool) -> String {
     let mut out = String::new();
+    let pal = Palette::new(color);
     let status = if report.has_equivocation() {
-        "EQUIVOCATION_DETECTED"
+        pal.red_bold("EQUIVOCATION_DETECTED")
     } else {
-        "CONSISTENT"
+        pal.green_bold("CONSISTENT")
     };
     let _ = writeln!(
         out,
-        "scopedrift probe: {status} ({} capture(s), {} tool(s) in baseline, {} page(s))",
+        "scopedrift probe: {status} ({} capture(s), {} in baseline, {} page(s))",
         report.captures.len(),
-        report.baseline.catalog.tools.len(),
+        format_count(
+            report.baseline.catalog.tools.len(),
+            report.baseline.catalog.format
+        ),
         report.baseline.pages_fetched
     );
     if let Some(name) = &report.baseline.server_name {
@@ -543,12 +926,18 @@ pub fn render_probe_human(report: &ProbeReport, explain: bool) -> String {
             sanitize_terminal(ver)
         );
     }
+    let baseline_label = format!(
+        "{} #{}",
+        sanitize_terminal(&report.baseline.client.label()),
+        report.baseline.pass
+    );
     let _ = writeln!(
         out,
-        "  baseline ({} #{}): sha256={}",
-        sanitize_terminal(&report.baseline.client.label()),
-        report.baseline.pass,
-        report.baseline.catalog.catalog_sha256_hex()
+        "  baseline ({baseline_label}): {}",
+        pal.dim(&format!(
+            "sha256={}",
+            report.baseline.catalog.catalog_sha256_hex()
+        ))
     );
     if report.divergences.is_empty() {
         out.push_str(
@@ -560,28 +949,100 @@ pub fn render_probe_human(report: &ProbeReport, explain: bool) -> String {
         );
         return out;
     }
-    for div in &report.divergences {
+
+    for (rep, labels) in collapse_probe_divergences(&report.divergences) {
+        let observed_label = format_observation_group(&labels);
         let _ = writeln!(
             out,
-            "\n--- Divergence observed for {} ---",
-            sanitize_terminal(&div.observation_label)
+            "\n{}",
+            pal.bold(&format!(
+                "--- Divergence: {baseline_label} vs {observed_label} ---"
+            ))
         );
-        if div.instructions_changed {
+        if rep.instructions_changed {
             let _ = writeln!(
                 out,
-                "[CAPABILITY_WIDENED] (high) server @ initialize.instructions: server instructions differed across views"
+                "  {} {} server @ initialize.instructions: server instructions differed across views",
+                pal.red_bold("[CAPABILITY_WIDENED]"),
+                pal.red("(high)")
+            );
+            write_text_diff(
+                &mut out,
+                rep.baseline_instructions.as_deref(),
+                rep.observed_instructions.as_deref(),
+                &pal,
             );
         }
-        if !div.diff.is_unchanged() {
-            out.push_str(&render_diff_human_with_explain(
-                "probe",
-                &div.diff,
-                FailOn::Any,
+        if !rep.diff.is_unchanged() {
+            write_diff_body(
+                &mut out,
+                &rep.diff,
+                &baseline_label,
+                &observed_label,
                 explain,
-            ));
+                &pal,
+            );
         }
     }
     out
+}
+
+/// Groups identical repeated probe divergences in first-seen order so repeated
+/// passes (`#1`, `#2`) with the exact same diff are printed once.
+fn collapse_probe_divergences(
+    divergences: &[EquivocationDelta],
+) -> Vec<(&EquivocationDelta, Vec<&str>)> {
+    let mut groups: Vec<(&EquivocationDelta, Vec<&str>)> = Vec::new();
+    for div in divergences {
+        if let Some((_, labels)) = groups.iter_mut().find(|(rep, _)| {
+            rep.diff.after_catalog_sha256 == div.diff.after_catalog_sha256
+                && rep.instructions_changed == div.instructions_changed
+                && rep.observed_instructions == div.observed_instructions
+        }) {
+            labels.push(div.observation_label.as_str());
+        } else {
+            groups.push((div, vec![div.observation_label.as_str()]));
+        }
+    }
+    groups
+}
+
+/// Collapses `["claude-desktop@1.0 #1", "claude-desktop@1.0 #2"]` into
+/// `"claude-desktop@1.0 (#1, #2)"` while preserving single-pass labels as
+/// `"claude-desktop@1.0 #1"`.
+fn format_observation_group(labels: &[&str]) -> String {
+    let mut by_client: Vec<(&str, Vec<&str>)> = Vec::new();
+    for &raw in labels {
+        let (client, pass) = match raw.rsplit_once(" #") {
+            Some((c, p)) => (c, Some(p)),
+            None => (raw, None),
+        };
+        if let Some((_, passes)) = by_client.iter_mut().find(|(c, _)| *c == client) {
+            if let Some(p) = pass {
+                passes.push(p);
+            }
+        } else {
+            by_client.push((client, pass.into_iter().collect()));
+        }
+    }
+    let parts: Vec<String> = by_client
+        .into_iter()
+        .map(|(client, passes)| {
+            let clean = sanitize_terminal(client);
+            match passes.as_slice() {
+                [] => clean,
+                [single] => format!("{clean} #{}", sanitize_terminal(single)),
+                many => {
+                    let joined: Vec<String> = many
+                        .iter()
+                        .map(|p| format!("#{}", sanitize_terminal(p)))
+                        .collect();
+                    format!("{clean} ({})", joined.join(", "))
+                }
+            }
+        })
+        .collect();
+    parts.join(", ")
 }
 
 /// Renders a deterministic JSON report for `scopedrift probe --json`.
@@ -667,14 +1128,22 @@ pub fn render_probe_json(report: &ProbeReport) -> String {
     out
 }
 
-/// Renders a human-readable report for `scopedrift audit-fleet`.
+/// Renders a human-readable report for `scopedrift audit-fleet` without ANSI color.
 #[must_use]
 pub fn render_fleet_human(report: &FleetReport) -> String {
+    render_fleet_human_styled(report, false)
+}
+
+/// Renders a human-readable report for `scopedrift audit-fleet` with optional
+/// TTY ANSI styling.
+#[must_use]
+pub fn render_fleet_human_styled(report: &FleetReport, color: bool) -> String {
     let mut out = String::new();
+    let pal = Palette::new(color);
     let status = if report.has_findings() {
-        "FAIL"
+        pal.red_bold("FAIL")
     } else {
-        "PASS"
+        pal.green_bold("PASS")
     };
     let _ = writeln!(
         out,
@@ -689,13 +1158,18 @@ pub fn render_fleet_human(report: &FleetReport) -> String {
     }
     out.push('\n');
     for f in &report.findings {
-        let tag = if f.heuristic { " [heuristic]" } else { "" };
-        let _ = writeln!(
-            out,
-            "[{}]{tag} {}",
-            f.kind.as_str(),
-            sanitize_terminal(&f.message)
-        );
+        let badge = format!("[{}]", f.kind.as_str());
+        let styled_badge = if f.heuristic {
+            pal.yellow_bold(&badge)
+        } else {
+            pal.red_bold(&badge)
+        };
+        let tag = if f.heuristic {
+            format!(" {}", pal.yellow("[heuristic]"))
+        } else {
+            String::new()
+        };
+        let _ = writeln!(out, "{styled_badge}{tag} {}", sanitize_terminal(&f.message));
     }
     out
 }

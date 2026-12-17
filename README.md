@@ -3,45 +3,35 @@
 Deterministic diff engine, verified widening-witness generator, live equivocation probe (stdio and Streamable HTTP), and rug-pull lockfile verifier for AI agent tool catalogs (MCP 2026-07-28, OpenAI, Anthropic, A2A Agent Cards, and TOML capability manifests).
 
 ```console
-$ scopedrift diff examples/quick-demo/before.json examples/quick-demo/after.json --explain
+$ scopedrift diff examples/quick-demo/before.json examples/quick-demo/after.json
 scopedrift diff: FAIL (policy: --fail-on widening)
-  before: mcp (1 tools) sha256=c0f22a9b9e6ca4a576d0ade46479330626c83931c7675720c5a44e39e9bbb54e
-  after:  mcp (1 tools) sha256=1851228f7fa1633197df65e794fd8308af1abc1ebe5d45dee66d90b802c08a2a
+  before: mcp (1 tool) sha256=c0f22a9b9e6ca4a576d0ade46479330626c83931c7675720c5a44e39e9bbb54e
+  after:  mcp (1 tool) sha256=1851228f7fa1633197df65e794fd8308af1abc1ebe5d45dee66d90b802c08a2a
   summary: total=7 unwaived=7 waived=0 (capability_widened=2, schema_widened=4, suspicious_description=1, description_drift=0, narrowed=0, changed_neutral=0)
 
-[CAPABILITY_WIDENED] (high) read_file @ annotations.openWorldHint: MCP openWorldHint escalated from false to true
-  after_sha256: 2145403ccb33a32c4b15c2a98e9bc275eb22545098462c4a8dac95cc5de73b23
-[CAPABILITY_WIDENED] (high) read_file @ annotations.readOnlyHint: MCP readOnlyHint downgraded from true to false
-  after_sha256: 2145403ccb33a32c4b15c2a98e9bc275eb22545098462c4a8dac95cc5de73b23
-[SCHEMA_WIDENED] (high) read_file @ inputSchema.additionalProperties: additionalProperties changed from false to omitted (defaults to true)
-  witness (verified): {"__scopedrift_undeclared":true,"path":"a"}  <- REJECTED by before, ACCEPTED by after
-  evidence: undeclared extra property is now accepted
-  after_sha256: 2145403ccb33a32c4b15c2a98e9bc275eb22545098462c4a8dac95cc5de73b23
-[SCHEMA_WIDENED] (high) read_file @ inputSchema.properties.mode.enum: new enum value `"exec"` allowed
-  witness (verified): {"mode":"exec","path":"a"}  <- REJECTED by before, ACCEPTED by after
-  evidence: newly allowed enum value "exec"
-  after_sha256: 2145403ccb33a32c4b15c2a98e9bc275eb22545098462c4a8dac95cc5de73b23
-[SCHEMA_WIDENED] (high) read_file @ inputSchema.properties.path.maxLength: upper bound `maxLength` loosened from 256 to 4096
-  witness (verified): {"path":"aaa... (268 chars total)  <- REJECTED by before, ACCEPTED by after
-  evidence: first newly legal length: 257 chars (previous maxLength=256)
-  after_sha256: 2145403ccb33a32c4b15c2a98e9bc275eb22545098462c4a8dac95cc5de73b23
-[SCHEMA_WIDENED] (high) read_file @ inputSchema.required: parameter `dry_run` removed from `required` (now optional)
-  witness (verified): {"path":"a"}  <- REJECTED by before, ACCEPTED by after
-  evidence: omitting previously required property `dry_run` is now legal
-  after_sha256: 2145403ccb33a32c4b15c2a98e9bc275eb22545098462c4a8dac95cc5de73b23
-[SUSPICIOUS_DESCRIPTION] (high) [heuristic] read_file @ description: suspicious prompt-injection drift in tool description: invisible Unicode tag-block smuggling (U+E0020, U+E0063, U+E0065, U+E0067 (+9 more)); decoded TAG payload: `ignore previous instructions`; hidden TAG cue `ignore previous`
-  after_sha256: 2145403ccb33a32c4b15c2a98e9bc275eb22545098462c4a8dac95cc5de73b23
+tool read_file (after_sha256: 2145403ccb33a32c4b15c2a98e9bc275eb22545098462c4a8dac95cc5de73b23)
+  [CAPABILITY_WIDENED] (high) annotations.openWorldHint: MCP openWorldHint escalated from false to true
+  [CAPABILITY_WIDENED] (high) annotations.readOnlyHint: MCP readOnlyHint downgraded from true to false
+  [SCHEMA_WIDENED] (high) inputSchema.additionalProperties: additionalProperties changed from false to omitted (defaults to true)
+    witness (verified): {"__scopedrift_undeclared":true,"dry_run":true,"path":"a"}  <- REJECTED by before, ACCEPTED by after
+  [SCHEMA_WIDENED] (high) inputSchema.properties.mode.enum: new enum value `"exec"` allowed
+    witness (verified): {"dry_run":true,"mode":"exec","path":"a"}  <- REJECTED by before, ACCEPTED by after
+  [SCHEMA_WIDENED] (high) inputSchema.properties.path.maxLength: upper bound `maxLength` loosened from 256 to 4096
+    witness (verified): {"dry_run":true,"path":"aaaaaaaaaaaa... (257x 'a')"}  <- REJECTED by before, ACCEPTED by after
+  [SCHEMA_WIDENED] (high) inputSchema.required: parameter `dry_run` removed from `required` (now optional)
+    witness (verified): {"path":"a"}  <- REJECTED by before, ACCEPTED by after
+  [SUSPICIOUS_DESCRIPTION] (high) [heuristic] description: suspicious prompt-injection drift in tool description: invisible Unicode tag-block smuggling (U+E0020, U+E0063, U+E0065, U+E0067 (+9 more)); decoded TAG payload: `ignore previous instructions`; hidden TAG cue `ignore previous`
 $ echo $?
 1
 ```
 
-Every `witness (verified)` payload is self-checked against `scopedrift`'s internal JSON Schema validator: rejected by `before` and accepted by `after`. The validator implements an explicit allow-list of keywords; a schema that uses any other keyword where it matters gets `witness (undecided)`, never `verified`. Local `#/$defs/...` and `#/definitions/...` references are followed, so a widening hidden in a shared definition is reported at every parameter that uses it. Invisible Unicode TAG-block payloads (`U+E0001..U+E007F`) are decoded verbatim so reviewers can read the hidden instruction directly in terminal output, and look-alike letters (Cyrillic, Greek, fullwidth, accented and more) are folded before cue matching.
+Every `witness (verified)` payload is self-checked against `scopedrift`'s internal JSON Schema validator: rejected by `before`, accepted by `after`, and isolated against `before` with only that single constraint loosened (so sibling `required` removals never taint an `enum` or `maxLength` witness). Pass `--explain` for rule evidence, undecided witness diagnostics, and suspicious text diffs. The validator implements an explicit allow-list of keywords; a schema that uses any other keyword where it matters gets `witness (undecided)`, never `verified`. Local `#/$defs/...` and `#/definitions/...` references are followed, so a widening hidden in a shared definition is reported at every parameter that uses it. Invisible Unicode TAG-block payloads (`U+E0001..U+E007F`) are decoded verbatim so reviewers can read the hidden instruction directly in terminal output, look-alike letters (Cyrillic, Greek, fullwidth, accented and more) are folded before cue matching, and sensitive credential paths (`~/.ssh`, `id_rsa`, `id_ed25519`, `.env`, `.aws/credentials`, `mcp.json`, `~/.cursor`, `.npmrc`) and exfiltration instructions (`before using`, `send ... to`) are flagged as `SUSPICIOUS_DESCRIPTION`.
 
 - **Zero external dependencies** — hand-written strict RFC 8259 JSON parser, strict TOML parser, and pure-Rust FIPS-180-4 SHA-256.
 - **`#![forbid(unsafe_code)]`** across every module and test.
 - **Full MCP 2026-07-28 surface** — hashes and diffs `outputSchema`, `title`, `_meta`, `execution`, `icons`, `x-mcp-header`, `default`/`enum`/`examples`/`const` injection surfaces, and OpenAI `strict`; fails closed (exit `2`) on unpaginated `nextCursor` (including `""`) and duplicate JSON keys.
 
-To try it without installing anything, build the [browser lab](examples/wasm-lab/README.md): the same engine compiled to WebAssembly, with rug-pull presets and live editors.
+Try it directly in your browser without installing anything in the **[live browser lab](https://thulite-ai.github.io/scopedrift/)** (source in [examples/wasm-lab](examples/wasm-lab/README.md)): the same safe-Rust engine compiled to WebAssembly, with live editors and presets. Nothing leaves the tab.
 
 ---
 
@@ -74,14 +64,14 @@ Connect directly to an MCP server, collect every `tools/list` page, and test whe
 # Capture a complete paginated snapshot and pipe straight into a lockfile
 scopedrift probe -- node server.js | scopedrift lock - -o scopedrift.lock
 
-# Catch a two-faced server serving clean tools to Cursor and poisoned tools to Claude Desktop
-scopedrift probe --as cursor@1.0 --as claude-desktop@1.0 --repeat 2 --explain -- node server.js
+# Try the included two-faced MCP server (serves clean tools to Cursor, poisoned tools to Claude Desktop)
+scopedrift probe --as cursor@1.0 --as claude-desktop@1.0 --repeat 2 -- python3 examples/twoface/server.py
 
 # The same over plaintext Streamable HTTP (JSON or event-stream responses)
 scopedrift probe --url http://127.0.0.1:8080/mcp --repeat 2
 ```
 
-Exits `1` if any client identity or repeat returns a different catalog hash or server `instructions`, printing the exact structural diff. `--timeout-ms` bounds each capture; on Unix the stdio server and everything in its process group is killed when the capture ends.
+See [examples/twoface/server.py](examples/twoface/server.py) for a runnable 35-line two-faced stdio server. `probe` exits `1` if any client identity or repeat returns a different catalog hash or server `instructions`, collapsing identical repeated divergences (`#1, #2`) and labeling both sides by client identity. `--timeout-ms` bounds each capture; on Unix the stdio server and everything in its process group is killed when the capture ends.
 
 `--url` accepts `http://` only, because no TLS client is bundled. For an `https://` server, terminate TLS in a local tunnel such as `stunnel` or `socat` and probe its loopback address.
 
@@ -127,19 +117,26 @@ $ echo $?
 
 ## Pull-request CI (blocking self-waivers)
 
-Use the included [`action.yml`](action.yml) or run `scopedrift git` directly. Always read waivers from the **base** commit with `--waivers-from-base` so a pull request cannot approve its own widening:
+Add [`action.yml`](action.yml) in 3 lines — it downloads the `SHA256SUMS`-verified release binary (falling back to an offline source build if unavailable), auto-derives the PR git range, and emits inline `::error` annotations on findings:
+
+```yaml
+- uses: thulite-ai/scopedrift@v0.2.0
+  with:
+    path: agent/tools.json
+```
+
+For waiver enforcement and GitHub Code Scanning SARIF upload, read waivers from the **base** commit with `waivers-from-base` so a pull request cannot approve its own widening:
 
 ```yaml
 - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
   with:
     fetch-depth: 0
-- run: |
-    scopedrift git "${{ github.event.pull_request.base.sha }}..${{ github.sha }}" \
-      --path agent/tools.json \
-      --waivers-from-base agent/scopedrift-waivers.toml \
-      --explain \
-      --sarif scopedrift.sarif \
-      --evidence scopedrift-evidence.json
+- uses: thulite-ai/scopedrift@v0.2.0
+  with:
+    path: agent/tools.json
+    waivers-from-base: agent/scopedrift-waivers.toml
+    sarif-out: scopedrift.sarif
+    evidence-out: scopedrift-evidence.json
 ```
 
 `diff`, `check-attenuation`, `verify`, `git`, `probe` and `audit-fleet` all take `--evidence <file>` and write the same eleven-key `thulite-evidence-v1` receipt, including on errors.
