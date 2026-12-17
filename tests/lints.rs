@@ -363,7 +363,7 @@ const ALLOWED_TABLES: [&str; 11] = [
     "lints.clippy",
 ];
 
-const ALLOWED_PACKAGE_KEYS: [&str; 11] = [
+const ALLOWED_PACKAGE_KEYS: [&str; 12] = [
     "name",
     "version",
     "edition",
@@ -375,6 +375,7 @@ const ALLOWED_PACKAGE_KEYS: [&str; 11] = [
     "readme",
     "keywords",
     "categories",
+    "exclude",
 ];
 
 fn manifest_problem(manifest: &str) -> Option<String> {

@@ -1,6 +1,8 @@
-# scopedrift
+<h1 align="center"><img src="docs/assets/readme-hero-scopedrift-1600x500.png" alt="scopedrift: pin the contract, prove the drift" width="800"></h1>
 
 Deterministic diff engine, verified widening-witness generator, live equivocation probe (stdio and Streamable HTTP), and rug-pull lockfile verifier for AI agent tool catalogs (MCP 2026-07-28, OpenAI, Anthropic, A2A Agent Cards, and TOML capability manifests).
+
+![scopedrift diff proving schema widening with verified witnesses and decoded Unicode tag smuggling](docs/assets/terminal-scopedrift.png)
 
 ```console
 $ scopedrift diff examples/quick-demo/before.json examples/quick-demo/after.json
@@ -32,6 +34,8 @@ Every `witness (verified)` payload is self-checked against `scopedrift`'s intern
 - **Full MCP 2026-07-28 surface** — hashes and diffs `outputSchema`, `title`, `_meta`, `execution`, `icons`, `x-mcp-header`, `default`/`enum`/`examples`/`const` injection surfaces, and OpenAI `strict`; fails closed (exit `2`) on unpaginated `nextCursor` (including `""`) and duplicate JSON keys.
 
 Try it directly in your browser without installing anything in the **[live browser lab](https://thulite-ai.github.io/scopedrift/)** (source in [examples/wasm-lab](examples/wasm-lab/README.md)): the same safe-Rust engine compiled to WebAssembly, with live editors and presets. Nothing leaves the tab.
+
+![scopedrift WebAssembly browser lab showing verified widening witnesses](docs/assets/scopedrift-lab.png)
 
 ---
 
