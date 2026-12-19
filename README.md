@@ -2,13 +2,13 @@
 
 An update to `read_file` makes `dry_run` optional. Which requests can the tool now accept? Scopedrift compares MCP tool definitions and shows a request that crosses the old boundary.
 
-[Download v0.2.0](https://github.com/thulite-ai/scopedrift/releases/tag/v0.2.0) · [crates.io](https://crates.io/crates/scopedrift) · Linux x86-64 · macOS arm64 and x86-64
+[Download v0.2.1](https://github.com/thulite-ai/scopedrift/releases/tag/v0.2.1) · [crates.io](https://crates.io/crates/scopedrift) · Linux x86-64 · macOS arm64 and x86-64
 
-**In this checkout · 0.2.1 candidate** · [Save and replay schema regressions](#save-and-replay-schema-regressions). The download above is the last published version.
+**New in 0.2.1** · [Save and replay schema regressions](#save-and-replay-schema-regressions)
 
 ## First run
 
-Run this in the [v0.2.0 source tree](https://github.com/thulite-ai/scopedrift/tree/v0.2.0) with Rust installed.
+Run this in the [v0.2.1 source tree](https://github.com/thulite-ai/scopedrift/tree/v0.2.1) with Rust installed.
 
 ```sh
 cargo run --release --locked --offline -- diff examples/quick-demo/before.json examples/quick-demo/after.json
@@ -157,7 +157,7 @@ $ echo $?
 Add [`action.yml`](action.yml) in 3 lines — it downloads the `SHA256SUMS`-verified release binary (falling back to an offline source build if unavailable), auto-derives the PR git range, and emits inline `::error` annotations on findings:
 
 ```yaml
-- uses: thulite-ai/scopedrift@v0.2.0
+- uses: thulite-ai/scopedrift@v0.2.1
   with:
     path: agent/tools.json
 ```
@@ -168,7 +168,7 @@ For waiver enforcement and GitHub Code Scanning SARIF upload, read waivers from 
 - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
   with:
     fetch-depth: 0
-- uses: thulite-ai/scopedrift@v0.2.0
+- uses: thulite-ai/scopedrift@v0.2.1
   with:
     path: agent/tools.json
     waivers-from-base: agent/scopedrift-waivers.toml
