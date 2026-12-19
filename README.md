@@ -4,6 +4,8 @@ An update to `read_file` makes `dry_run` optional. Which requests can the tool n
 
 [Download v0.2.0](https://github.com/thulite-ai/scopedrift/releases/tag/v0.2.0) · [crates.io](https://crates.io/crates/scopedrift) · Linux x86-64 · macOS arm64 and x86-64
 
+**In this checkout · 0.2.1 candidate** · [Save and replay schema regressions](#save-and-replay-schema-regressions). The download above is the last published version.
+
 ## First run
 
 Run this in the [v0.2.0 source tree](https://github.com/thulite-ai/scopedrift/tree/v0.2.0) with Rust installed.
@@ -60,7 +62,7 @@ Every `witness (verified)` payload is self-checked against `scopedrift`'s intern
 
 ## Save and replay schema regressions
 
-In a development checkout, export verified input and output examples to a new file. The sample diff still exits 1. Both replays should exit 0.
+In the 0.2.1 source tree, export verified input and output examples to a new file. The sample diff still exits 1. Both replays should exit 0.
 
 ```sh
 cargo run --locked --offline -- diff examples/quick-demo/before.json examples/quick-demo/after.json --export-tests tests.json
