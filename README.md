@@ -1,4 +1,4 @@
-<h1 align="center"><img src="docs/assets/readme-hero-scopedrift-1600x500.png" alt="scopedrift: pin the contract, prove the drift" width="800"></h1>
+<h1 align="center"><img src="docs/assets/first-run.svg" alt="scopedrift · What can the new tool accept? A verified example for read_file. A path without dry_run is rejected by the previous schema and accepted by the current schema." width="900"></h1>
 
 An update to `read_file` makes `dry_run` optional. Which requests can the tool now accept? Scopedrift compares MCP tool definitions and shows a request that crosses the old boundary.
 
