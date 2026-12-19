@@ -1,8 +1,25 @@
 <h1 align="center"><img src="docs/assets/readme-hero-scopedrift-1600x500.png" alt="scopedrift: pin the contract, prove the drift" width="800"></h1>
 
-Deterministic diff engine, verified widening-witness generator, live equivocation probe (stdio and Streamable HTTP), and rug-pull lockfile verifier for AI agent tool catalogs (MCP 2026-07-28, OpenAI, Anthropic, A2A Agent Cards, and TOML capability manifests).
+An update to `read_file` makes `dry_run` optional. Which requests can the tool now accept? Scopedrift compares MCP tool definitions and shows a request that crosses the old boundary.
+
+[Download v0.2.0](https://github.com/thulite-ai/scopedrift/releases/tag/v0.2.0) · [crates.io](https://crates.io/crates/scopedrift) · Linux x86-64 · macOS arm64 and x86-64
+
+## First run
+
+Run this in the [v0.2.0 source tree](https://github.com/thulite-ai/scopedrift/tree/v0.2.0) with Rust installed.
+
+```sh
+cargo run --release --locked --offline -- diff examples/quick-demo/before.json examples/quick-demo/after.json
+```
+
+**Expected exit 1.** The default policy blocks the wider contract. The example produces seven findings. Look for `{"path":"a"}` among the verified witnesses. The old schema rejects it and the new schema accepts it.
+
+[Explore more examples in the browser lab](https://thulite-ai.github.io/scopedrift/).
 
 ![scopedrift diff proving schema widening with verified witnesses and decoded Unicode tag smuggling](docs/assets/terminal-scopedrift.png)
+
+<details>
+<summary>Full output from the sample catalogs</summary>
 
 ```console
 $ scopedrift diff examples/quick-demo/before.json examples/quick-demo/after.json
@@ -27,13 +44,15 @@ $ echo $?
 1
 ```
 
+</details>
+
 Every `witness (verified)` payload is self-checked against `scopedrift`'s internal JSON Schema validator: rejected by `before`, accepted by `after`, and isolated against `before` with only that single constraint loosened (so sibling `required` removals never taint an `enum` or `maxLength` witness). Pass `--explain` for rule evidence, undecided witness diagnostics, and suspicious text diffs. The validator implements an explicit allow-list of keywords; a schema that uses any other keyword where it matters gets `witness (undecided)`, never `verified`. Local `#/$defs/...` and `#/definitions/...` references are followed, so a widening hidden in a shared definition is reported at every parameter that uses it. Invisible Unicode TAG-block payloads (`U+E0001..U+E007F`) are decoded verbatim so reviewers can read the hidden instruction directly in terminal output, look-alike letters (Cyrillic, Greek, fullwidth, accented and more) are folded before cue matching, and sensitive credential paths (`~/.ssh`, `id_rsa`, `id_ed25519`, `.env`, `.aws/credentials`, `mcp.json`, `~/.cursor`, `.npmrc`) and exfiltration instructions (`before using`, `send ... to`) are flagged as `SUSPICIOUS_DESCRIPTION`.
 
 - **Zero external dependencies** — hand-written strict RFC 8259 JSON parser, strict TOML parser, and pure-Rust FIPS-180-4 SHA-256.
 - **`#![forbid(unsafe_code)]`** across every module and test.
 - **Full MCP 2026-07-28 surface** — hashes and diffs `outputSchema`, `title`, `_meta`, `execution`, `icons`, `x-mcp-header`, `default`/`enum`/`examples`/`const` injection surfaces, and OpenAI `strict`; fails closed (exit `2`) on unpaginated `nextCursor` (including `""`) and duplicate JSON keys.
 
-Try it directly in your browser without installing anything in the **[live browser lab](https://thulite-ai.github.io/scopedrift/)** (source in [examples/wasm-lab](examples/wasm-lab/README.md)): the same safe-Rust engine compiled to WebAssembly, with live editors and presets. Nothing leaves the tab.
+[Open the browser lab](https://thulite-ai.github.io/scopedrift/) (source in [examples/wasm-lab](examples/wasm-lab/README.md)): the same safe-Rust engine compiled to WebAssembly, with live editors and presets. Nothing leaves the tab.
 
 ![scopedrift WebAssembly browser lab showing verified widening witnesses](docs/assets/scopedrift-lab.png)
 
