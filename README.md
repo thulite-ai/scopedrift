@@ -58,6 +58,18 @@ Every `witness (verified)` payload is self-checked against `scopedrift`'s intern
 
 ---
 
+## Save and replay schema regressions
+
+In a development checkout, export verified input and output examples to a new file. The sample diff still exits 1. Both replays should exit 0.
+
+```sh
+cargo run --locked --offline -- diff examples/quick-demo/before.json examples/quick-demo/after.json --export-tests tests.json
+cargo run --locked --offline -- replay tests.json --before examples/quick-demo/before.json
+cargo run --locked --offline -- replay tests.json --after examples/quick-demo/after.json
+```
+
+Check the fixture into your test suite after review. Use `--before` to require rejection or `--after` to preserve acceptance in a later catalog. A changed verdict exits 1. A missing tool, indeterminate validation, invalid suite or empty test set exits 2. Only verified examples are included, even when a waiver applies. These data-only checks never call the tools and cover only the saved examples.
+
 ## Delegated catalogs and A2A Agent Cards
 
 Check a proposed child catalog against the authority declared by its parent.

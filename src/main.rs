@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod regression;
+
 use std::fs;
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -60,7 +62,7 @@ fn run(args: &[String]) -> Result<u8> {
     let Some(first) = args.first() else {
         print_usage(&mut io::stderr())?;
         return Err(Error::Usage(String::from(
-            "missing subcommand (expected `diff`, `check-attenuation`, `lock`, `verify`, `git`, `probe`, or `audit-fleet`)",
+            "missing subcommand (expected `diff`, `replay`, `check-attenuation`, `lock`, `verify`, `git`, `probe`, or `audit-fleet`)",
         )));
     };
 
@@ -74,13 +76,14 @@ fn run(args: &[String]) -> Result<u8> {
             Ok(EXIT_CLEAN)
         }
         "diff" | "check-attenuation" => run_comparison(first, args.get(1..).unwrap_or(&[])),
+        "replay" => regression::replay(args.get(1..).unwrap_or(&[])),
         "lock" => run_lock(args.get(1..).unwrap_or(&[])),
         "verify" => run_verify(args.get(1..).unwrap_or(&[])),
         "git" => run_git(args.get(1..).unwrap_or(&[])),
         "probe" => run_probe(args.get(1..).unwrap_or(&[])),
         "audit-fleet" => run_audit_fleet(args.get(1..).unwrap_or(&[])),
         other => Err(Error::Usage(format!(
-            "unknown subcommand `{other}` (expected `diff`, `check-attenuation`, `lock`, `verify`, `git`, `probe`, or `audit-fleet`)"
+            "unknown subcommand `{other}` (expected `diff`, `replay`, `check-attenuation`, `lock`, `verify`, `git`, `probe`, or `audit-fleet`)"
         ))),
     }
 }
@@ -130,6 +133,7 @@ fn run_comparison(command: &str, args: &[String]) -> Result<u8> {
     let attenuation = command == "check-attenuation";
     let mut format = FormatSelection::Auto;
     let mut fail_on = FailOn::Widening;
+    let mut export_tests = None;
     let mut waivers_path: Option<PathBuf> = None;
     let mut sinks = OutputSinks::default();
     let mut positionals: Vec<String> = Vec::new();
@@ -150,6 +154,11 @@ fn run_comparison(command: &str, args: &[String]) -> Result<u8> {
             i += step;
         } else if !attenuation && let Some((val, step)) = take_option(args, i, "--fail-on")? {
             fail_on = parse_fail_on_arg(val)?;
+            i += step;
+        } else if !attenuation && let Some((val, step)) = take_option(args, i, "--export-tests")? {
+            if export_tests.replace(PathBuf::from(val)).is_some() {
+                return Err(Error::Usage("duplicate --export-tests".into()));
+            }
             i += step;
         } else if !attenuation && let Some((val, step)) = take_option(args, i, "--waivers")? {
             waivers_path = Some(PathBuf::from(val));
@@ -175,6 +184,10 @@ fn run_comparison(command: &str, args: &[String]) -> Result<u8> {
         }
     }
 
+    if let Some(path) = &export_tests {
+        // Check before even the error reporters can write to the export path.
+        regression::check_destination(path, &sinks)?;
+    }
     let (left, right) = if attenuation {
         ("parent", "child")
     } else {
@@ -211,6 +224,9 @@ fn run_comparison(command: &str, args: &[String]) -> Result<u8> {
             apply_waivers(&mut report, &waivers);
         }
 
+        if let Some(path) = &export_tests {
+            regression::export(path, &report, &before_cat, &after_cat)?;
+        }
         let uri = if after_arg == "-" {
             None
         } else {
@@ -934,7 +950,8 @@ fn print_usage(w: &mut dyn io::Write) -> io::Result<()> {
         w,
         "scopedrift {VERSION} - Deterministic diff engine & lockfile verifier for AI agent tool catalogs\n\n\
          USAGE:\n\
-         \x20 scopedrift diff <before> <after> [--format <fmt>] [--fail-on <policy>] [--waivers <file>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
+         \x20 scopedrift diff <before> <after> [--export-tests <new-file>] [--format <fmt>] [--fail-on <policy>] [--waivers <file>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
+         \x20 scopedrift replay <tests.json> --before|--after <catalog> [--format <fmt>]\n\
          \x20 scopedrift check-attenuation <parent> <child> [--format <fmt>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
          \x20 scopedrift lock <input> [-o|--output <file>] [--format <fmt>] [--sign-key <key>] [--namespace <ns>] [--json]\n\
          \x20 scopedrift verify <input> --lock <file> [--expect-lock-sha256 <hex>] [--sig <file> --allowed-signers <file> --principal <id>] [--waivers <file>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
@@ -958,7 +975,7 @@ fn print_comparison_usage(w: &mut dyn io::Write, attenuation: bool) -> io::Resul
     writeln!(
         w,
         "USAGE:\n\
-         \x20 scopedrift diff <before> <after> [--format auto|mcp|openai|anthropic|manifest|a2a] [--fail-on widening|description|any] [--waivers <file.toml>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\n\
+         \x20 scopedrift diff <before> <after> [--export-tests <new-file>] [--format auto|mcp|openai|anthropic|manifest|a2a] [--fail-on widening|description|any] [--waivers <file.toml>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\n\
          Pass `-` for either <before> or <after> to read from stdin."
     )
 }

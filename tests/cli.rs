@@ -780,3 +780,103 @@ fn cli_ux_default_witness_compact_json_per_tool_header_desc_diff_lock_and_io_pat
     assert!(render_error_line("boom", true).contains("\x1b[1;31mscopedrift: ERROR\x1b[0m"));
     assert!(!render_error_line("boom", false).contains('\u{001b}'));
 }
+
+#[test]
+fn verified_tests_replay_without_invoking_tools() {
+    let dir = TempDir::new("replay");
+    let file = dir.path.join("tests.json");
+    let tests = file.to_str().unwrap();
+    let before = "examples/quick-demo/before.json";
+    let after = "examples/quick-demo/after.json";
+    let export = ["diff", before, after, "--export-tests", tests];
+    assert_eq!(run_cli(&export).status.code(), Some(1));
+    let saved = fs::read_to_string(&file).unwrap();
+    let data = parse_json(&saved).unwrap();
+    assert_eq!(data.get("tests").unwrap().as_array().unwrap().len(), 4);
+    assert!(saved.contains(&"a".repeat(257)));
+    assert_eq!(run_cli(&export).status.code(), Some(2));
+    assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+    for (side, path, code) in [
+        ("--before", before, 0),
+        ("--after", after, 0),
+        ("--before", after, 1),
+        ("--after", before, 1),
+    ] {
+        assert_eq!(
+            run_cli(&["replay", tests, side, path]).status.code(),
+            Some(code)
+        );
+    }
+    for bad in [
+        saved.replace("\"before\":false", "\"before\":true"),
+        saved.replace("read_file", "absent"),
+        r#"{"format":"scopedrift-tests-v1","tests":[]}"#.into(),
+    ] {
+        fs::write(&file, bad).unwrap();
+        assert_eq!(
+            run_cli(&["replay", tests, "--after", after]).status.code(),
+            Some(2)
+        );
+    }
+}
+
+#[test]
+fn replay_rechecks_output_and_refuses_unknown_validation() {
+    let dir = TempDir::new("outputs");
+    let write = |file: &str, schema: &str| {
+        dir.write(file,&format!(r#"{{"tools":[{{"name":"example","inputSchema":{{"type":"object"}},"outputSchema":{schema}}}]}}"#))
+    };
+    let before = write(
+        "before.json",
+        r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}"#,
+    );
+    let after = write(
+        "after.json",
+        r#"{"type":"object","properties":{"id":{"type":"string"}}}"#,
+    );
+    let unknown = write("unknown.json", r#"{"type":"object","unmodeled":true}"#);
+    let suite = dir.path.join("out.json");
+    let tests = suite.to_str().unwrap();
+    let args = [
+        "diff",
+        before.to_str().unwrap(),
+        after.to_str().unwrap(),
+        "--export-tests",
+        tests,
+    ];
+    assert_eq!(run_cli(&args).status.code(), Some(1));
+    assert!(fs::read_to_string(&suite).unwrap().contains("outputSchema"));
+    assert_eq!(
+        run_cli(&["replay", tests, "--after", after.to_str().unwrap()])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_cli(&["replay", tests, "--after", unknown.to_str().unwrap()])
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn export_and_reports_cannot_share_a_destination_through_a_parent_alias() {
+    let dir = TempDir::new("sinks");
+    fs::create_dir(dir.path.join("inner")).unwrap();
+    let export = dir.path.join("suite.json");
+    let alias = dir.path.join("inner/../suite.json");
+    for flag in ["--evidence", "--sarif"] {
+        let out = run_cli(&[
+            "diff",
+            "examples/quick-demo/before.json",
+            "examples/quick-demo/after.json",
+            "--export-tests",
+            export.to_str().unwrap(),
+            flag,
+            alias.to_str().unwrap(),
+        ]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!export.exists());
+    }
+}
