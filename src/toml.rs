@@ -110,6 +110,8 @@ pub fn format_toml_basic_string(s: &str) -> String {
 /// Returns [`Error::TomlParse`] on syntax errors, duplicate keys/tables, or
 /// excessive nesting depth.
 pub fn parse_toml(input: &str) -> Result<TomlTable> {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    refuse_lone_carriage_return(input)?;
     let mut parser = TomlParser {
         bytes: input.as_bytes(),
         src: input,
@@ -123,6 +125,22 @@ pub fn parse_toml(input: &str) -> Result<TomlTable> {
     };
     parser.parse_document()?;
     Ok(parser.root)
+}
+
+/// TOML ends a line with `\n` or `\r\n`. An editor can show a carriage return
+/// on its own as a line break that this reader would not see.
+fn refuse_lone_carriage_return(input: &str) -> Result<()> {
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        let line = line.strip_suffix("\r\n").unwrap_or(line);
+        if let Some(pos) = line.find('\r') {
+            return Err(Error::TomlParse {
+                message: String::from("bare carriage return is not allowed in TOML"),
+                line: idx + 1,
+                column: pos + 1,
+            });
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -209,33 +227,11 @@ impl TomlParser<'_> {
         Ok(())
     }
 
+    /// Leaves a comment or line break for `skip_ws_and_comments`.
     fn expect_line_end(&mut self) -> Result<()> {
         self.skip_inline_ws();
         match self.peek() {
-            None => Ok(()),
-            Some(b'\n') => {
-                let _ = self.advance_byte();
-                Ok(())
-            }
-            Some(b'\r') => {
-                let _ = self.advance_byte();
-                if self.peek() == Some(b'\n') {
-                    let _ = self.advance_byte();
-                    Ok(())
-                } else {
-                    Err(self.err("bare carriage return is not allowed in TOML"))
-                }
-            }
-            Some(b'#') => {
-                self.skip_comment()?;
-                if self.peek() == Some(b'\r') {
-                    let _ = self.advance_byte();
-                }
-                if self.peek() == Some(b'\n') {
-                    let _ = self.advance_byte();
-                }
-                Ok(())
-            }
+            None | Some(b'\r' | b'\n' | b'#') => Ok(()),
             Some(_) => Err(self.err("unexpected trailing token on line")),
         }
     }

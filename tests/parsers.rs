@@ -185,10 +185,19 @@ max_bytes = 1_048_576
         "a = \"\\q\"\n",
         "a = \"unterminated\n",
         "a = { x = 1, x = 2 }\n",
+        "a = 1\rb = 2\n",
+        "\ra = 1\n",
+        "a = [1,\r2]\n",
+        "a = \"\"\"x\ry\"\"\"\n",
+        "a = 1 # c\rb = 2\n",
         &deep_arr,
     ] {
         assert!(parse_toml(bad).is_err(), "expected TOML error for: {bad:?}");
     }
+
+    let windows = parse_toml("\u{feff}a = \"\"\"x\r\ny\"\"\"\r\nb = 2 # c\r\n").unwrap();
+    assert_eq!(windows.get("a").and_then(TomlValue::as_str), Some("x\r\ny"));
+    assert_eq!(windows.get("b").and_then(TomlValue::as_integer), Some(2));
 }
 
 #[test]
