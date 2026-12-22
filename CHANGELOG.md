@@ -3,7 +3,7 @@
 ## 0.3.0 · 2026-12-22
 
 - Hostile text is found wherever it stands in a tool. The check used to read descriptions, defaults and similar places. Instructions in a `pattern`, in a new `required` name or in a value of the wrong type, such as `"title": ["..."]`, passed with exit 0, and many of them were printed as `UNCHANGED`.
-- A keyword with a value of the wrong type, such as `"maxLength": "10"`, fails closed like an unknown keyword. Adding, changing or removing one used to be left out of the report.
+- A keyword with a value of the wrong type, such as `"maxLength": "10"`, fails closed like an unknown keyword. A `title` or `description` of the wrong type counts as `DESCRIPTION_DRIFT`, which passes by default. Adding, changing or removing such a value used to be left out of the report.
 - Numbers are compared exactly. `9007199254740993.0` used to be read as `9007199254740992`, so raising a bound from one to the other was `UNCHANGED`. A number with more digits than a 64-bit float can hold, such as `0.10000000000000001` or 2^256 - 1 written in full, is refused with exit 2.
 - A list under a keyword that JSON Schema does not have, such as `"x-ui": {"enum": [...]}`, keeps its order. A changed order used to be `UNCHANGED`. A lockfile that pins such a list may need a new `lock`.
 - An OpenAI tool with a field named `function.` and more beside its `function` is refused. Such a field could hide a change inside `function`.
