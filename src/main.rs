@@ -71,6 +71,7 @@ fn run(args: &[String]) -> Result<u8> {
         )));
     };
 
+    let rest = args.get(1..).unwrap_or(&[]);
     match first.as_str() {
         "-h" | "--help" => {
             print_out(USAGE)?;
@@ -80,17 +81,18 @@ fn run(args: &[String]) -> Result<u8> {
             print_out(&format!("scopedrift {VERSION}\n"))?;
             Ok(EXIT_CLEAN)
         }
-        "diff" | "check-attenuation" => run_comparison(first, args.get(1..).unwrap_or(&[])),
-        "replay" => regression::replay(args.get(1..).unwrap_or(&[])),
-        "lock" => run_lock(args.get(1..).unwrap_or(&[])),
-        "verify" => run_verify(args.get(1..).unwrap_or(&[])),
-        "git" => run_git(args.get(1..).unwrap_or(&[])),
-        "probe" => run_probe(args.get(1..).unwrap_or(&[])),
-        "audit-fleet" => run_audit_fleet(args.get(1..).unwrap_or(&[])),
+        "diff" | "check-attenuation" => run_comparison(first, rest),
+        "replay" => regression::replay(rest),
+        "lock" => run_lock(rest),
+        "verify" => run_verify(rest),
+        "git" => run_git(rest),
+        "probe" => run_probe(rest),
+        "audit-fleet" => run_audit_fleet(rest),
         other => Err(Error::Usage(format!(
             "unknown subcommand `{other}` (expected `diff`, `replay`, `check-attenuation`, `lock`, `verify`, `git`, `probe`, or `audit-fleet`)"
         ))),
     }
+    .inspect_err(|err| retire_reports(first, rest, err))
 }
 
 #[derive(Default)]
@@ -119,6 +121,40 @@ fn write_error_sinks(command: &str, sinks: &OutputSinks, err: &Error, subjects: 
             .with_subjects(subjects.iter().cloned())
             .to_json()
     });
+}
+
+/// A command line that is refused checks nothing, so a report from an earlier run must not
+/// stand in for this one. Any other file is left alone, such as the report of another tool:
+/// these words may name anything. Options stop at `--`; the words after it belong to the
+/// probed server.
+fn retire_reports(command: &str, args: &[String], err: &Error) {
+    let end = args.iter().position(|arg| arg == "--");
+    let args = args.get(..end.unwrap_or(args.len())).unwrap_or(args);
+    // A run that failed later on has already said so in its reports.
+    let stale = |flag: &str, kind: &str, error: &str| {
+        (0..args.len())
+            .filter_map(|i| take_option(args, i, flag).ok().flatten())
+            .map(|(path, _)| PathBuf::from(path))
+            .find(|path| {
+                path.is_file()
+                    && fs::read_to_string(path)
+                        .is_ok_and(|old| old.contains(kind) && !old.contains(error))
+            })
+    };
+    let sinks = OutputSinks {
+        sarif_path: stale(
+            "--sarif",
+            "\"driver\": {\n          \"name\": \"scopedrift\"",
+            "\"executionSuccessful\": false",
+        ),
+        evidence_path: stale(
+            "--evidence",
+            "\"schema\": \"thulite-evidence-v1\",\n  \"tool\": \"scopedrift\"",
+            "\"outcome\": \"unknown\"",
+        ),
+        ..OutputSinks::default()
+    };
+    write_error_sinks(command, &sinks, err, &[]);
 }
 
 /// Runs `body`, recording any error in the requested report files together with

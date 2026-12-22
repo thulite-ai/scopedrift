@@ -881,6 +881,58 @@ fn export_and_reports_cannot_share_a_destination_through_a_parent_alias() {
     }
 }
 
+/// A report from an earlier run must not stand in for a run that checked nothing.
+#[test]
+fn a_refused_command_line_retires_older_reports() {
+    let dir = TempDir::new("retire");
+    let catalog = dir.write("catalog.json", r#"{"tools":[]}"#);
+    let catalog = catalog.to_str().unwrap();
+    let evidence = dir.path.join("evidence.json");
+    let sarif = dir.path.join("report.sarif");
+    let inline = format!("--evidence={}", evidence.display());
+    let reports = [&inline, "--sarif", sarif.to_str().unwrap()];
+    let stored = |path: &Path| fs::read_to_string(path).unwrap();
+    for refused in [
+        &["diff", catalog, catalog, "--no-such-flag"][..],
+        &["diff", catalog, catalog, "--format", "nonsense"],
+        &["dif", catalog, catalog],
+        &["verify", catalog],
+        &["probe", "--no-such-flag"],
+        &["audit-fleet", catalog],
+    ] {
+        let good = run_cli(&[&["diff", catalog, catalog], &reports[..]].concat());
+        assert_eq!(good.status.code(), Some(0), "{good:?}");
+        assert!(stored(&evidence).contains(r#""outcome": "pass""#));
+        assert!(stored(&sarif).contains(r#""executionSuccessful": true"#));
+
+        let out = run_cli(&[refused, &reports[..]].concat());
+        assert_eq!(out.status.code(), Some(2), "{refused:?}");
+        let text = stored(&evidence);
+        assert!(text.contains(r#""outcome": "unknown""#), "{refused:?}");
+        assert!(text.contains(r#""error": "#), "{text}");
+        assert!(stored(&sarif).contains(r#""executionSuccessful": false"#));
+    }
+    // The refused words can name a file that this tool never wrote, or belong to the server.
+    let theirs = "{\n  \"schema\": \"thulite-evidence-v1\",\n  \"tool\": \"toolmark\",\n";
+    let theirs = dir.write("theirs.json", theirs);
+    for path in [Path::new(catalog), &theirs] {
+        let before = stored(path);
+        let out = run_cli(&[
+            "diff",
+            "--no-such-flag",
+            "--evidence",
+            path.to_str().unwrap(),
+        ]);
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(stored(path), before);
+    }
+    run_cli(&[&["diff", catalog, catalog], &reports[..]].concat());
+    let probe = ["probe", "--no-such-flag", "--", "server"];
+    let out = run_cli(&[&probe, &reports[..]].concat());
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stored(&evidence).contains(r#""outcome": "pass""#));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_write_is_an_error_and_an_early_reader_is_not() {

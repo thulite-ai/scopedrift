@@ -9,6 +9,7 @@
 - A TOML key or table name with very many parts is refused. It used to overflow the stack and crash.
 - A TOML file that defines the same table twice is refused, whether by a header, a dotted key or a value. Other readers refuse such a file, and scopedrift merged the two. A table below `[[name]]` may now follow each of them, and a text may end with quotes right before its closing `"""`.
 - TOML files may start with a byte order mark. A carriage return without a line feed is refused.
+- A command line that is refused, for example for a misspelled option, turns older reports at its `--evidence` and `--sarif` paths into error reports. They used to stay there and say that the check passed.
 - A reader that leaves early, such as `head`, no longer turns the answer into an error with exit 2. The exit code stays the verdict, and so does the evidence file. `replay` stopped with a panic message in that case, and on a full disk.
 - Text output and evidence claims count in plain words, such as `1 capture` and `3 findings`. The JSON fields are unchanged.
 
