@@ -1586,6 +1586,7 @@ fn diff_schema(before: &JsonValue, after: &JsonValue, path: &str, ctx: &mut Tool
         return;
     };
 
+    let start = ctx.findings.len();
     diff_schema_docs(old_obj, new_obj, path, ctx);
     diff_schema_type(old_obj.get("type"), new_obj.get("type"), path, ctx);
     diff_schema_properties(old_obj, new_obj, path, ctx);
@@ -1615,9 +1616,72 @@ fn diff_schema(before: &JsonValue, after: &JsonValue, path: &str, ctx: &mut Tool
         ctx,
     );
     diff_all_of(old_obj.get("allOf"), new_obj.get("allOf"), path, ctx);
+    widen_beside_unevaluated(old_obj, new_obj, path, start, ctx);
     diff_mcp_header(old_obj, new_obj, path, ctx);
     diff_schema_default(old_obj.get("default"), new_obj.get("default"), path, ctx);
     diff_schema_extra_keys(old_obj, new_obj, path, ctx);
+}
+
+/// Reclassifies changes that look narrower on their own but can widen the
+/// node when it also carries `unevaluatedProperties` or `unevaluatedItems`.
+///
+/// Those keywords reject only what no sibling or in-place subschema
+/// evaluated. A new `allOf` branch, a new `anyOf` or `oneOf`, or a new
+/// `additionalProperties` or `items` schema can each mark more of the
+/// instance as evaluated, so a key or item the node used to reject becomes
+/// legal.
+fn widen_beside_unevaluated(
+    old_obj: &BTreeMap<String, JsonValue>,
+    new_obj: &BTreeMap<String, JsonValue>,
+    path: &str,
+    start: usize,
+    ctx: &mut ToolDiffCtx<'_>,
+) {
+    let constrains = |obj: &BTreeMap<String, JsonValue>| {
+        ["unevaluatedProperties", "unevaluatedItems"]
+            .iter()
+            .any(|key| obj.get(*key).is_some_and(|v| v != &JsonValue::Bool(true)))
+    };
+    if !constrains(old_obj) && !constrains(new_obj) {
+        return;
+    }
+    for keyword in ["additionalProperties", "items", "allOf", "anyOf", "oneOf"] {
+        let (old_v, new_v) = (old_obj.get(keyword), new_obj.get(keyword));
+        let evaluates_more = match (keyword, old_v, new_v) {
+            (_, _, None | Some(JsonValue::Bool(false))) => false,
+            (_, None, Some(_)) => true,
+            ("allOf", Some(JsonValue::Array(old)), Some(JsonValue::Array(new))) => {
+                new.iter().any(|branch| !old.contains(branch))
+            }
+            _ => false,
+        };
+        if !evaluates_more {
+            continue;
+        }
+        let field_path = format!("{path}.{keyword}");
+        let note = "beside `unevaluatedProperties` or `unevaluatedItems` it can mark more of the input as evaluated (fail-closed widening)";
+        let mut reported = false;
+        for finding in ctx.findings.get_mut(start..).unwrap_or(&mut []) {
+            if finding.path != field_path {
+                continue;
+            }
+            if finding.kind == FindingKind::Narrowed {
+                finding.kind = FindingKind::SchemaWidened;
+                finding.severity = FindingKind::SchemaWidened.severity();
+                finding.message = format!("{}; {note}", finding.message);
+            }
+            reported |= finding.kind == FindingKind::SchemaWidened;
+        }
+        if !reported {
+            ctx.push(
+                FindingKind::SchemaWidened,
+                field_path,
+                format!("`{keyword}` added; {note}"),
+                old_v.map(JsonValue::to_canonical_json),
+                new_v.map(JsonValue::to_canonical_json),
+            );
+        }
+    }
 }
 
 fn diff_mcp_header(

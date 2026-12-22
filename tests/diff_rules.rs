@@ -1331,3 +1331,98 @@ fn heuristic_catches_credential_paths_and_exfil_send_without_false_positives() {
         assert!(!r.has_violation(FailOn::Widening));
     }
 }
+
+#[test]
+fn keywords_beside_unevaluated_properties_that_mark_keys_evaluated_widen() {
+    // `unevaluatedProperties: false` rejects every key no sibling or in-place
+    // subschema evaluated. Adding such a keyword makes more keys legal, so a
+    // change that would narrow elsewhere widens here.
+    let wrap =
+        |schema: &str| format!(r#"{{"tools":[{{"name":"write_note","inputSchema":{schema}}}]}}"#);
+    let before = wrap(
+        r#"{"type":"object","properties":{"text":{"type":"string"}},"unevaluatedProperties":false}"#,
+    );
+    for (label, after_schema) in [
+        (
+            "allOf added",
+            r#"{"type":"object","properties":{"text":{"type":"string"}},"allOf":[{"properties":{"path":{"type":"string"}}}],"unevaluatedProperties":false}"#,
+        ),
+        (
+            "anyOf added",
+            r#"{"type":"object","properties":{"text":{"type":"string"}},"anyOf":[{"properties":{"path":{}}}],"unevaluatedProperties":false}"#,
+        ),
+        (
+            "oneOf added",
+            r#"{"type":"object","properties":{"text":{"type":"string"}},"oneOf":[{"properties":{"path":{}}}],"unevaluatedProperties":false}"#,
+        ),
+        (
+            "additionalProperties schema added",
+            r#"{"type":"object","properties":{"text":{"type":"string"}},"additionalProperties":{"type":"string"},"unevaluatedProperties":false}"#,
+        ),
+        (
+            "additionalProperties true added",
+            r#"{"type":"object","properties":{"text":{"type":"string"}},"additionalProperties":true,"unevaluatedProperties":false}"#,
+        ),
+    ] {
+        let report = diff_auto(&before, &wrap(after_schema));
+        assert!(
+            report.has_violation(FailOn::Widening),
+            "{label}: a widening passed: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.kind != FindingKind::Narrowed),
+            "{label}: still called narrowed: {:?}",
+            report.findings
+        );
+    }
+
+    // The same edit narrows when nothing reads the evaluated keys.
+    let plain = wrap(r#"{"type":"object","properties":{"text":{"type":"string"}}}"#);
+    let plain_after = wrap(
+        r#"{"type":"object","properties":{"text":{"type":"string"}},"allOf":[{"properties":{"path":{"type":"string"}}}]}"#,
+    );
+    let report = diff_auto(&plain, &plain_after);
+    assert!(
+        !report.has_violation(FailOn::Widening),
+        "{:?}",
+        report.findings
+    );
+
+    // `unevaluatedItems` reads `items` the same way.
+    let items_before = wrap(
+        r#"{"type":"object","properties":{"tags":{"type":"array","unevaluatedItems":false}}}"#,
+    );
+    let items_after = wrap(
+        r#"{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"},"unevaluatedItems":false}}}"#,
+    );
+    let report = diff_auto(&items_before, &items_after);
+    assert!(
+        report.has_violation(FailOn::Widening),
+        "items beside unevaluatedItems: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn removals_beside_unevaluated_properties_stay_narrowed() {
+    let wrap =
+        |schema: &str| format!(r#"{{"tools":[{{"name":"write_note","inputSchema":{schema}}}]}}"#);
+    let before = wrap(
+        r#"{"type":"object","anyOf":[{"properties":{"a":{}}},{"properties":{"b":{}}}],"unevaluatedProperties":false}"#,
+    );
+    for after in [
+        r#"{"type":"object","anyOf":[{"properties":{"a":{}}}],"unevaluatedProperties":false}"#,
+        r#"{"type":"object","anyOf":[{"properties":{"a":{}}},{"properties":{"b":{}}}],"additionalProperties":false,"unevaluatedProperties":false}"#,
+    ] {
+        let report = diff_auto(&before, &wrap(after));
+        assert!(
+            !report.has_violation(FailOn::Widening),
+            "{after}: {:?}",
+            report.findings
+        );
+    }
+}
