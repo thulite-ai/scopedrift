@@ -43,33 +43,17 @@ fn evaluate(row: &Json, catalog: &Catalog) -> Result<bool> {
         .ok_or_else(|| invalid(&format!("inconclusive validation for {tool} {path}")))
 }
 
-/// A new file cannot be canonicalized, but its parent directory can.
+/// The tests go to a new file. A report whose path is a dangling link could create that file
+/// first, so such a path is refused.
 pub(super) fn check_destination(path: &Path, sinks: &super::OutputSinks) -> Result<()> {
-    let destination = |p: &Path| {
-        let parent = p
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let name = p
-            .file_name()
-            .ok_or_else(|| invalid("output must name a file"))?;
-        let dir = fs::canonicalize(parent).map_err(|e| Error::io_write(p, e))?;
-        Ok::<_, Error>(dir.join(name))
-    };
     if path.try_exists().map_err(|e| Error::io_write(path, e))? || path.is_symlink() {
         return Err(invalid("--export-tests requires a new file"));
     }
-    let target = destination(path)?;
-    for other in [&sinks.sarif_path, &sinks.evidence_path]
+    let mut reports = [&sinks.sarif_path, &sinks.evidence_path]
         .into_iter()
-        .flatten()
-    {
-        if other.is_symlink() && !other.exists() {
-            return Err(invalid("report path is a dangling link"));
-        }
-        if destination(other)? == target {
-            return Err(invalid("choose a distinct file for --export-tests"));
-        }
+        .flatten();
+    if reports.any(|report| report.is_symlink() && !report.exists()) {
+        return Err(invalid("report path is a dangling link"));
     }
     Ok(())
 }
@@ -168,7 +152,9 @@ pub(super) fn replay(args: &[String]) -> Result<u8> {
             if accepted { "accepted" } else { "rejected" }
         );
     }
-    let _ = writeln!(report, "{} cases, {failed} failed ({side})", cases.len());
+    let count = cases.len();
+    let what = if count == 1 { "case" } else { "cases" };
+    let _ = writeln!(report, "{count} {what}, {failed} failed ({side})");
     super::print_out(&report)?;
     Ok(u8::from(failed != 0))
 }

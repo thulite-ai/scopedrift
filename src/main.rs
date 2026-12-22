@@ -170,6 +170,10 @@ fn with_error_sinks(
     })
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "CLI argument parsing and comparison for `diff` and `check-attenuation`"
+)]
 fn run_comparison(command: &str, args: &[String]) -> Result<u8> {
     let attenuation = command == "check-attenuation";
     let (usage, left, right) = if attenuation {
@@ -201,7 +205,7 @@ fn run_comparison(command: &str, args: &[String]) -> Result<u8> {
         } else if !attenuation && let Some((val, step)) = take_option(args, i, "--fail-on")? {
             fail_on = parse_fail_on_arg(val)?;
             i += step;
-        } else if !attenuation && let Some((val, step)) = take_option(args, i, "--export-tests")? {
+        } else if !attenuation && let Some((val, step)) = take_output(args, i, "--export-tests")? {
             if export_tests.replace(PathBuf::from(val)).is_some() {
                 return Err(Error::Usage("duplicate --export-tests".into()));
             }
@@ -209,10 +213,10 @@ fn run_comparison(command: &str, args: &[String]) -> Result<u8> {
         } else if !attenuation && let Some((val, step)) = take_option(args, i, "--waivers")? {
             waivers_path = Some(PathBuf::from(val));
             i += step;
-        } else if let Some((val, step)) = take_option(args, i, "--sarif")? {
+        } else if let Some((val, step)) = take_output(args, i, "--sarif")? {
             sinks.sarif_path = Some(PathBuf::from(val));
             i += step;
-        } else if let Some((val, step)) = take_option(args, i, "--evidence")? {
+        } else if let Some((val, step)) = take_output(args, i, "--evidence")? {
             sinks.evidence_path = Some(PathBuf::from(val));
             i += step;
         } else if arg == "--" {
@@ -230,21 +234,27 @@ fn run_comparison(command: &str, args: &[String]) -> Result<u8> {
         }
     }
 
+    let [before_arg, after_arg] = positionals.as_slice() else {
+        return Err(Error::Usage(format!(
+            "`{command}` requires exactly two positional arguments: <{left}> <{right}>"
+        )));
+    };
+    if before_arg == "-" && after_arg == "-" {
+        return Err(Error::Usage(format!(
+            "cannot read both <{left}> and <{right}> from stdin `-`"
+        )));
+    }
     if let Some(path) = &export_tests {
-        // Check before even the error reporters can write to the export path.
         regression::check_destination(path, &sinks)?;
     }
+    check_outputs(
+        [Path::new(before_arg), Path::new(after_arg)]
+            .into_iter()
+            .chain(waivers_path.as_deref()),
+        &[("--export-tests", export_tests.as_deref())],
+        &sinks,
+    )?;
     with_error_sinks(command, &sinks, |subjects| {
-        let [before_arg, after_arg] = positionals.as_slice() else {
-            return Err(Error::Usage(format!(
-                "`{command}` requires exactly two positional arguments: <{left}> <{right}>"
-            )));
-        };
-        if before_arg == "-" && after_arg == "-" {
-            return Err(Error::Usage(format!(
-                "cannot read both <{left}> and <{right}> from stdin `-`"
-            )));
-        }
         let before_text = read_input(&format!("{left}_catalog"), before_arg, subjects)?;
         let after_text = read_input(&format!("{right}_catalog"), after_arg, subjects)?;
 
@@ -279,6 +289,10 @@ fn run_comparison(command: &str, args: &[String]) -> Result<u8> {
     })
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "CLI argument parsing and output for `lock`"
+)]
 fn run_lock(args: &[String]) -> Result<u8> {
     let mut format = FormatSelection::Auto;
     let mut output_path: Option<PathBuf> = None;
@@ -298,8 +312,8 @@ fn run_lock(args: &[String]) -> Result<u8> {
         } else if let Some((val, step)) = take_option(args, i, "--format")? {
             format = parse_format_arg(val)?;
             i += step;
-        } else if let Some((val, step)) = take_short_or_long_option(args, i, "-o", "--output")? {
-            output_path = Some(PathBuf::from(val));
+        } else if let Some((val, step)) = take_answer(args, i)? {
+            output_path = val.map(PathBuf::from);
             i += step;
         } else if let Some((val, step)) = take_option(args, i, "--sign-key")? {
             sign_key = Some(PathBuf::from(val));
@@ -333,6 +347,21 @@ fn run_lock(args: &[String]) -> Result<u8> {
             "`--sign-key` requires `-o|--output <file>` so `ssh-keygen -Y sign` can write `<file>.sig`",
         )));
     }
+
+    let sig_path = sign_key
+        .as_ref()
+        .and(output_path.as_deref())
+        .map(signature_path);
+    check_outputs(
+        [Path::new(input_arg)]
+            .into_iter()
+            .chain(sign_key.as_deref()),
+        &[
+            ("--output", output_path.as_deref()),
+            ("the signature", sig_path.as_deref()),
+        ],
+        &OutputSinks::default(),
+    )?;
 
     let input_text = read_input("catalog", input_arg, &mut Vec::new())?;
     let catalog = parse_catalog(&input_text, format)?;
@@ -441,10 +470,10 @@ fn run_verify(args: &[String]) -> Result<u8> {
         } else if let Some((val, step)) = take_option(args, i, "--waivers")? {
             waivers_path = Some(PathBuf::from(val));
             i += step;
-        } else if let Some((val, step)) = take_option(args, i, "--sarif")? {
+        } else if let Some((val, step)) = take_output(args, i, "--sarif")? {
             sinks.sarif_path = Some(PathBuf::from(val));
             i += step;
-        } else if let Some((val, step)) = take_option(args, i, "--evidence")? {
+        } else if let Some((val, step)) = take_output(args, i, "--evidence")? {
             sinks.evidence_path = Some(PathBuf::from(val));
             i += step;
         } else if arg == "--" {
@@ -480,6 +509,15 @@ fn run_verify(args: &[String]) -> Result<u8> {
         )));
     }
 
+    check_outputs(
+        [Path::new(input_arg), &lock_file_path]
+            .into_iter()
+            .chain(sig_path.as_deref())
+            .chain(allowed_signers.as_deref())
+            .chain(waivers_path.as_deref()),
+        &[],
+        &sinks,
+    )?;
     with_error_sinks("verify", &sinks, |subjects| {
         // Pin, signature, parse and receipt all use this one buffer.
         let lock_text = read_file("lockfile", &lock_file_path, subjects)?;
@@ -572,10 +610,10 @@ fn run_git(args: &[String]) -> Result<u8> {
         } else if let Some((val, step)) = take_option(args, i, "--waivers-from-base")? {
             waivers_from_base = Some(val.to_owned());
             i += step;
-        } else if let Some((val, step)) = take_option(args, i, "--sarif")? {
+        } else if let Some((val, step)) = take_output(args, i, "--sarif")? {
             sinks.sarif_path = Some(PathBuf::from(val));
             i += step;
-        } else if let Some((val, step)) = take_option(args, i, "--evidence")? {
+        } else if let Some((val, step)) = take_output(args, i, "--evidence")? {
             sinks.evidence_path = Some(PathBuf::from(val));
             i += step;
         } else if arg == "--" {
@@ -610,6 +648,12 @@ fn run_git(args: &[String]) -> Result<u8> {
         )));
     }
 
+    // The files in the work tree are not read, but they are what the paths name.
+    let repo = repo_dir.as_deref().unwrap_or(Path::new("."));
+    let mut inputs = vec![repo.join(&rel_path)];
+    inputs.extend(waivers_from_base.as_ref().map(|path| repo.join(path)));
+    inputs.extend(waivers_path.clone());
+    check_outputs(inputs.iter().map(PathBuf::as_path), &[], &sinks)?;
     with_error_sinks("git", &sinks, |subjects| {
         let (base_rev, head_rev) = parse_rev_range(revspec)?;
         let mut read_blob = |role: &str, rev: &str, path: &str| -> Result<String> {
@@ -675,7 +719,7 @@ fn run_probe(args: &[String]) -> Result<u8> {
         } else if let Some((val, step)) = take_option(args, i, "--url")? {
             url = Some(val.to_owned());
             i += step;
-        } else if let Some((val, step)) = take_option(args, i, "--evidence")? {
+        } else if let Some((val, step)) = take_output(args, i, "--evidence")? {
             sinks.evidence_path = Some(PathBuf::from(val));
             i += step;
         } else if let Some((val, step)) = take_option(args, i, "--as")? {
@@ -699,8 +743,8 @@ fn run_probe(args: &[String]) -> Result<u8> {
                 return Err(Error::Usage(String::from("`--timeout-ms` must be >= 1")));
             }
             i += step;
-        } else if let Some((val, step)) = take_short_or_long_option(args, i, "-o", "--output")? {
-            output_path = Some(PathBuf::from(val));
+        } else if let Some((val, step)) = take_answer(args, i)? {
+            output_path = val.map(PathBuf::from);
             i += step;
         } else if arg == "--" {
             if let Some(rest) = args.get(i + 1..) {
@@ -738,6 +782,11 @@ fn run_probe(args: &[String]) -> Result<u8> {
         });
     }
 
+    check_outputs(
+        server_cmd.iter().map(Path::new),
+        &[("--output", output_path.as_deref())],
+        &sinks,
+    )?;
     with_error_sinks("probe", &sinks, |subjects| {
         let report = probe_target_equivocation(
             target,
@@ -793,7 +842,7 @@ fn run_audit_fleet(args: &[String]) -> Result<u8> {
         } else if arg == "--json" {
             sinks.json_output = true;
             i += 1;
-        } else if let Some((val, step)) = take_option(args, i, "--evidence")? {
+        } else if let Some((val, step)) = take_output(args, i, "--evidence")? {
             sinks.evidence_path = Some(PathBuf::from(val));
             i += step;
         } else if let Some((val, step)) = take_option(args, i, "--format")? {
@@ -821,6 +870,7 @@ fn run_audit_fleet(args: &[String]) -> Result<u8> {
     }
 
     let entries = label_fleet_entries(&positionals)?;
+    check_outputs(entries.iter().map(|(_, path)| Path::new(path)), &[], &sinks)?;
     with_error_sinks("audit-fleet", &sinks, |subjects| {
         let mut catalogs = Vec::with_capacity(entries.len());
         for (server, path) in entries {
@@ -907,6 +957,55 @@ fn emit_diff_report(
     Ok(evidence.exit_code())
 }
 
+/// What tells one file from another: every path to a regular file gives the same answer,
+/// and so does every path to a place where there is no file yet. Devices and pipes have none.
+fn file_id(path: &Path) -> Option<PathBuf> {
+    match fs::metadata(path) {
+        #[cfg(unix)]
+        Ok(meta) if meta.is_file() => {
+            use std::os::unix::fs::MetadataExt as _;
+            Some(PathBuf::from(format!("{}:{}", meta.dev(), meta.ino())))
+        }
+        #[cfg(not(unix))]
+        Ok(meta) if meta.is_file() => fs::canonicalize(path).ok(),
+        Ok(_) => None,
+        Err(_) => {
+            let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
+            let folder = fs::canonicalize(folder.unwrap_or(Path::new("."))).ok()?;
+            Some(folder.join(path.file_name()?))
+        }
+    }
+}
+
+/// Refuses an output that would destroy an input file or another output. Call it before the
+/// error reports can write to one of them.
+fn check_outputs<'a>(
+    inputs: impl IntoIterator<Item = &'a Path>,
+    outputs: &[(&str, Option<&Path>)],
+    sinks: &OutputSinks,
+) -> Result<()> {
+    let mut taken: Vec<(PathBuf, String)> = inputs
+        .into_iter()
+        .filter_map(|path| Some((file_id(path)?, String::from("is an input file"))))
+        .collect();
+    let reports = [
+        ("--sarif", sinks.sarif_path.as_deref()),
+        ("--evidence", sinks.evidence_path.as_deref()),
+    ];
+    for (name, path) in outputs.iter().chain(&reports) {
+        let Some(path) = path else { continue };
+        let Some(id) = file_id(path) else { continue };
+        if let Some((_, why)) = taken.iter().find(|(other, _)| *other == id) {
+            return Err(Error::Usage(format!(
+                "`{name} {}` {why}; write it somewhere else",
+                path.display()
+            )));
+        }
+        taken.push((id, format!("names the same file as `{name}`")));
+    }
+    Ok(())
+}
+
 fn write_evidence(sinks: &OutputSinks, evidence: &Evidence) -> Result<()> {
     if let Some(path) = &sinks.evidence_path {
         write_file_bytes(path, evidence.to_json().as_bytes())?;
@@ -974,16 +1073,28 @@ fn take_option<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<Option<
     Ok(None)
 }
 
-fn take_short_or_long_option<'a>(
-    args: &'a [String],
-    idx: usize,
-    short: &str,
-    long: &str,
-) -> Result<Option<(&'a str, usize)>> {
-    if let Some(found) = take_option(args, idx, long)? {
-        return Ok(Some(found));
+/// The path an output option names. A word that starts with `-` is the next option, so the
+/// path was left out; `./-x` names a file that is really called `-x`.
+fn take_output<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<Option<(&'a str, usize)>> {
+    match take_option(args, idx, flag)? {
+        Some((path, _)) if path.is_empty() || path.starts_with('-') => Err(Error::Usage(format!(
+            "option `{flag}` requires a file to write"
+        ))),
+        found => Ok(found),
     }
-    take_option(args, idx, short)
+}
+
+/// The value of `-o`, where `-` means stdout, as leaving the option out does.
+fn take_answer(args: &[String], idx: usize) -> Result<Option<(Option<&str>, usize)>> {
+    for flag in ["--output", "-o"] {
+        if let Some(("-", step)) = take_option(args, idx, flag)? {
+            return Ok(Some((None, step)));
+        }
+        if let Some((path, step)) = take_output(args, idx, flag)? {
+            return Ok(Some((Some(path), step)));
+        }
+    }
+    Ok(None)
 }
 
 fn parse_format_arg(val: &str) -> Result<FormatSelection> {

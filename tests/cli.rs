@@ -802,10 +802,9 @@ fn verified_tests_replay_without_invoking_tools() {
         ("--before", after, 1),
         ("--after", before, 1),
     ] {
-        assert_eq!(
-            run_cli(&["replay", tests, side, path]).status.code(),
-            Some(code)
-        );
+        let out = run_cli(&["replay", tests, side, path]);
+        assert_eq!(out.status.code(), Some(code));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("\n4 cases, "));
     }
     for bad in [
         saved.replace("\"before\":false", "\"before\":true"),
@@ -846,12 +845,10 @@ fn replay_rechecks_output_and_refuses_unknown_validation() {
     ];
     assert_eq!(run_cli(&args).status.code(), Some(1));
     assert!(fs::read_to_string(&suite).unwrap().contains("outputSchema"));
-    assert_eq!(
-        run_cli(&["replay", tests, "--after", after.to_str().unwrap()])
-            .status
-            .code(),
-        Some(0)
-    );
+    let out = run_cli(&["replay", tests, "--after", after.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.ends_with("1 case, 0 failed (--after)\n"), "{text}");
     assert_eq!(
         run_cli(&["replay", tests, "--after", unknown.to_str().unwrap()])
             .status
@@ -878,6 +875,107 @@ fn export_and_reports_cannot_share_a_destination_through_a_parent_alias() {
         ]);
         assert_eq!(out.status.code(), Some(2));
         assert!(!export.exists());
+        // A report behind a link that leads nowhere yet could be written into the tests.
+        #[cfg(unix)]
+        {
+            let link = dir.path.join("link");
+            std::os::unix::fs::symlink("suite.json", &link).unwrap();
+            let out = run_cli(&[
+                "diff",
+                "examples/quick-demo/before.json",
+                "examples/quick-demo/after.json",
+                "--export-tests",
+                export.to_str().unwrap(),
+                flag,
+                link.to_str().unwrap(),
+            ]);
+            assert_eq!(out.status.code(), Some(2));
+            assert!(!export.exists());
+            fs::remove_file(link).unwrap();
+        }
+    }
+}
+
+/// Writing an output must not cost the user a catalog, or another output.
+#[test]
+fn an_output_never_replaces_an_input_or_another_output() {
+    let dir = TempDir::new("overwrite");
+    let demo = |name: &str| fs::read_to_string(format!("examples/quick-demo/{name}")).unwrap();
+    dir.write("a.json", &demo("before.json"));
+    dir.write("b.json", &demo("after.json"));
+    dir.write("a.sig", "not a signature\n");
+    dir.write("waivers.toml", "version = 1\n");
+    dir.write("server.py", "raise SystemExit(1)\n");
+    fs::create_dir(dir.path.join("sub")).unwrap();
+    // A second name of the same file.
+    fs::hard_link(dir.path.join("a.json"), dir.path.join("c.json")).unwrap();
+    let run = |line: &str| {
+        Command::new(BIN)
+            .args(line.split(' '))
+            .current_dir(&dir.path)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run("lock a.json -o a.lock").status.code(), Some(0));
+    run_git_cmd(&dir.path, &["init", "-q"]);
+    let files = || {
+        let mut all: Vec<_> = fs::read_dir(&dir.path)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| (fs::read_to_string(&path).unwrap(), path))
+            .collect();
+        all.sort();
+        all
+    };
+    let before = files();
+    for line in [
+        "diff a.json b.json --evidence a.json",
+        "diff a.json b.json --evidence c.json",
+        "diff a.json b.json --sarif sub/../b.json",
+        "diff a.json b.json --waivers waivers.toml --evidence waivers.toml",
+        "check-attenuation a.json b.json --sarif a.json",
+        "lock a.json -o a.json",
+        "lock a.json -o a --sign-key a.sig",
+        "verify a.json --lock a.lock --evidence a.lock",
+        "verify a.json --lock a.lock --sarif a.json",
+        "verify a.json --lock a.lock --sig a.sig --allowed-signers b.json --principal x --sarif a.sig",
+        "verify a.json --lock a.lock --sig a.sig --allowed-signers b.json --principal x --sarif b.json",
+        "git HEAD~1..HEAD --path a.json --evidence a.json",
+        "git HEAD~1..HEAD --path b.json --waivers-from-base a.json --evidence a.json",
+        "git HEAD~1..HEAD --path b.json --waivers a.json --evidence a.json",
+        "audit-fleet x=a.json y=b.json --evidence a.json",
+        "probe -o server.py -- python3 server.py",
+        "probe --evidence server.py -- python3 server.py",
+        "diff a.json b.json --sarif new --evidence sub/../new",
+        "diff a.json b.json --export-tests new --evidence new",
+        "probe -o new --evidence new -- python3 server.py",
+        // The path was left out.
+        "diff a.json b.json --sarif --evidence new",
+        "diff a.json b.json --evidence -",
+        "diff a.json b.json --export-tests ",
+        "verify a.json --lock a.lock --evidence --",
+        "lock a.json -o --json",
+        // The second catalog was left out, so the option takes it for its own.
+        "diff a.json --evidence b.json",
+    ] {
+        let out = run(line);
+        assert_eq!(out.status.code(), Some(2), "{line}: {out:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("usage error"), "{line}: {err}");
+        assert_eq!(files(), before, "{line}");
+    }
+    // `-` is stdout.
+    assert_eq!(run("lock a.json -o -").stdout, run("lock a.json").stdout);
+    assert_eq!(files(), before);
+    // Without a key there is no signature to write.
+    dir.write("n.sig", &demo("before.json"));
+    assert_eq!(run("lock n.sig -o n").status.code(), Some(0));
+    // A device is no file that could be lost.
+    #[cfg(unix)]
+    {
+        let out = run("diff a.json a.json --sarif /dev/null --evidence /dev/null");
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
     }
 }
 
