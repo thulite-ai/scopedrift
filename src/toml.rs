@@ -2,16 +2,19 @@
 //!
 //! Security properties:
 //! - Rejects duplicate keys in any table or inline table.
-//! - Rejects duplicate explicit `[table]` headers and conflicting table types.
-//! - Enforces a strict recursion depth limit ([`MAX_TOML_DEPTH`]).
+//! - Rejects a second definition of a table: by a header, a dotted key or a value.
+//! - Enforces a strict depth limit ([`MAX_TOML_DEPTH`]).
 //! - Fails closed on unknown escape sequences, invalid integers, or trailing tokens.
+//!
+//! Floats, dates, and integers in base 2, 8 or 16 are refused: nothing here uses them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, btree_map};
 use std::fmt::Write as _;
 
 use crate::error::{Error, Result};
 
-/// Maximum nesting depth for TOML arrays and inline tables.
+/// Maximum nesting depth of a TOML value. Each table around it counts, and so
+/// does each array and each part of a dotted key.
 pub const MAX_TOML_DEPTH: usize = 32;
 
 /// A TOML table mapping keys to values in deterministic lexicographic order.
@@ -118,13 +121,11 @@ pub fn parse_toml(input: &str) -> Result<TomlTable> {
         pos: 0,
         line: 1,
         column: 1,
-        root: TomlTable::new(),
-        current_path: Vec::new(),
-        defined_tables: BTreeSet::new(),
-        array_tables: BTreeSet::new(),
+        root: Open::new(Made::Header),
+        current: Vec::new(),
     };
     parser.parse_document()?;
-    Ok(parser.root)
+    Ok(parser.root.close())
 }
 
 /// TOML ends a line with `\n` or `\r\n`. An editor can show a carriage return
@@ -143,10 +144,136 @@ fn refuse_lone_carriage_return(input: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone)]
-enum PathSegment {
-    Key(String),
-    ArrayLast(String),
+/// An outcome whose error still lacks its place in the file.
+type Placeless<T> = std::result::Result<T, String>;
+
+/// How a table came to be, which decides who may still add to it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Made {
+    /// On the way to a table below it. Its own header may follow.
+    Implied,
+    /// By a dotted key. Only keys of the same section may add to it.
+    Dotted,
+    /// By its own header.
+    Header,
+}
+
+/// A table that is still being read.
+struct Open {
+    made: Made,
+    entries: BTreeMap<String, Entry>,
+}
+
+enum Entry {
+    /// Complete as written. Nothing may add to it, inline tables included.
+    Value(TomlValue),
+    Table(Open),
+    /// `[[name]]`: only the last table is still open.
+    Tables(Vec<Open>),
+}
+
+impl Open {
+    const fn new(made: Made) -> Self {
+        Self {
+            made,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// The table `key` on the way to one below it.
+    fn below(&mut self, key: &str) -> Placeless<&mut Self> {
+        let entry = self
+            .entries
+            .entry(key.to_owned())
+            .or_insert_with(|| Entry::Table(Self::new(Made::Implied)));
+        match entry {
+            Entry::Table(table) => Some(table),
+            Entry::Tables(tables) => tables.last_mut(),
+            Entry::Value(_) => None,
+        }
+        .ok_or_else(|| format!("key `{key}` is not a table that can be added to"))
+    }
+
+    /// Adds the table that the header `[keys]` names, or `[[keys]]` for an
+    /// array of tables.
+    fn header(&mut self, keys: &[String], array: bool) -> Placeless<()> {
+        let (last, parents) = split_keys(keys)?;
+        let parent = parents
+            .iter()
+            .try_fold(self, |table, key| table.below(key))?;
+        let name = keys.join(".");
+        match (parent.entries.entry(last.clone()), array) {
+            (btree_map::Entry::Vacant(slot), false) => {
+                slot.insert(Entry::Table(Self::new(Made::Header)));
+            }
+            (btree_map::Entry::Vacant(slot), true) => {
+                slot.insert(Entry::Tables(vec![Self::new(Made::Header)]));
+            }
+            (btree_map::Entry::Occupied(slot), _) => match (slot.into_mut(), array) {
+                (Entry::Table(table), false) if table.made == Made::Implied => {
+                    table.made = Made::Header;
+                }
+                (Entry::Tables(tables), true) => tables.push(Self::new(Made::Header)),
+                (Entry::Table(_), false) => return Err(format!("duplicate table `[{name}]`")),
+                (Entry::Tables(_), false) => {
+                    return Err(format!("`[{name}]` is already an array of tables"));
+                }
+                (Entry::Table(_), true) => {
+                    return Err(format!("`[[{name}]]` is already a single table"));
+                }
+                (Entry::Value(_), _) => return Err(format!("key `{name}` already has a value")),
+            },
+        }
+        Ok(())
+    }
+
+    /// Puts `value` at `keys`, which a dotted key may have several of.
+    fn put(&mut self, keys: &[String], value: TomlValue) -> Placeless<()> {
+        let (last, parents) = split_keys(keys)?;
+        let mut table = self;
+        for key in parents {
+            let entry = table
+                .entries
+                .entry(key.clone())
+                .or_insert_with(|| Entry::Table(Self::new(Made::Dotted)));
+            match entry {
+                Entry::Table(next) if next.made != Made::Header => {
+                    next.made = Made::Dotted;
+                    table = next;
+                }
+                _ => return Err(format!("key `{key}` is already defined")),
+            }
+        }
+        match table.entries.entry(last.clone()) {
+            btree_map::Entry::Vacant(slot) => {
+                slot.insert(Entry::Value(value));
+                Ok(())
+            }
+            btree_map::Entry::Occupied(_) => Err(format!("duplicate key `{}`", keys.join("."))),
+        }
+    }
+
+    fn close(self) -> TomlTable {
+        let close = |entry| match entry {
+            Entry::Value(value) => value,
+            Entry::Table(table) => TomlValue::Table(table.close()),
+            Entry::Tables(tables) => TomlValue::Array(
+                tables
+                    .into_iter()
+                    .map(|table| TomlValue::Table(table.close()))
+                    .collect(),
+            ),
+        };
+        self.entries
+            .into_iter()
+            .map(|(key, entry)| (key, close(entry)))
+            .collect()
+    }
+}
+
+fn split_keys(keys: &[String]) -> Placeless<(&String, &[String])> {
+    keys.split_last()
+        .ok_or_else(|| String::from("empty key path"))
 }
 
 struct TomlParser<'a> {
@@ -155,10 +282,9 @@ struct TomlParser<'a> {
     pos: usize,
     line: usize,
     column: usize,
-    root: TomlTable,
-    current_path: Vec<PathSegment>,
-    defined_tables: BTreeSet<Vec<String>>,
-    array_tables: BTreeSet<Vec<String>>,
+    root: Open,
+    /// The name in the last header, whose table the keys below it go into.
+    current: Vec<String>,
 }
 
 impl TomlParser<'_> {
@@ -168,6 +294,12 @@ impl TomlParser<'_> {
             line: self.line,
             column: self.column,
         }
+    }
+
+    fn too_deep(&self) -> Error {
+        self.err(format!(
+            "maximum TOML nesting depth ({MAX_TOML_DEPTH}) exceeded"
+        ))
     }
 
     fn peek(&self) -> Option<u8> {
@@ -252,7 +384,7 @@ impl TomlParser<'_> {
                 }
                 let _ = self.advance_byte();
                 self.skip_inline_ws();
-                let value = self.parse_value(0)?;
+                let value = self.parse_value(self.current.len() + keys.len() - 1)?;
                 self.expect_line_end()?;
                 self.insert_into_current(&keys, value)?;
             }
@@ -281,159 +413,19 @@ impl TomlParser<'_> {
         }
         self.expect_line_end()?;
 
-        if is_array {
-            self.open_array_table(&keys)
-        } else {
-            self.open_standard_table(&keys)
-        }
-    }
-
-    fn open_standard_table(&mut self, keys: &[String]) -> Result<()> {
-        if self.defined_tables.contains(keys) {
-            return Err(self.err(format!("duplicate table `[{}]`", keys.join("."))));
-        }
-        if self.array_tables.contains(keys) {
-            return Err(self.err(format!(
-                "cannot define standard table `[{}]` with same name as array of tables",
-                keys.join(".")
-            )));
-        }
-
-        let mut path_segments = Vec::with_capacity(keys.len());
-        let mut cursor = &mut self.root;
-        for (idx, key) in keys.iter().enumerate() {
-            let is_last = idx + 1 == keys.len();
-            if is_last {
-                match cursor.get_mut(key) {
-                    Some(TomlValue::Table(_)) => {
-                        // Previously implicitly created super-table; now explicitly defined.
-                    }
-                    Some(_) => {
-                        return Err(self.err(format!(
-                            "table `[{}]` conflicts with existing non-table key",
-                            keys.join(".")
-                        )));
-                    }
-                    None => {
-                        cursor.insert(key.clone(), TomlValue::Table(TomlTable::new()));
-                    }
-                }
-                path_segments.push(PathSegment::Key(key.clone()));
-                break;
-            }
-
-            if !cursor.contains_key(key) {
-                cursor.insert(key.clone(), TomlValue::Table(TomlTable::new()));
-            }
-            match cursor.get_mut(key) {
-                Some(TomlValue::Table(next)) => {
-                    path_segments.push(PathSegment::Key(key.clone()));
-                    cursor = next;
-                }
-                Some(TomlValue::Array(arr)) => {
-                    if let Some(TomlValue::Table(last)) = arr.last_mut() {
-                        path_segments.push(PathSegment::ArrayLast(key.clone()));
-                        cursor = last;
-                    } else {
-                        return Err(
-                            self.err(format!("key `{key}` is an array, not an array of tables"))
-                        );
-                    }
-                }
-                _ => {
-                    return Err(self.err(format!("key `{key}` is not a table")));
-                }
-            }
-        }
-
-        self.defined_tables.insert(keys.to_vec());
-        self.current_path = path_segments;
-        Ok(())
-    }
-
-    fn open_array_table(&mut self, keys: &[String]) -> Result<()> {
-        if self.defined_tables.contains(keys) {
-            return Err(self.err(format!(
-                "cannot define array of tables `[[{}]]` over standard table",
-                keys.join(".")
-            )));
-        }
-
-        let mut path_segments = Vec::with_capacity(keys.len());
-        let mut cursor = &mut self.root;
-        for (idx, key) in keys.iter().enumerate() {
-            let is_last = idx + 1 == keys.len();
-            if is_last {
-                match cursor.get_mut(key) {
-                    Some(TomlValue::Array(arr)) => {
-                        arr.push(TomlValue::Table(TomlTable::new()));
-                    }
-                    Some(_) => {
-                        return Err(self.err(format!(
-                            "array of tables `[[{}]]` conflicts with existing key",
-                            keys.join(".")
-                        )));
-                    }
-                    None => {
-                        cursor.insert(
-                            key.clone(),
-                            TomlValue::Array(vec![TomlValue::Table(TomlTable::new())]),
-                        );
-                    }
-                }
-                path_segments.push(PathSegment::ArrayLast(key.clone()));
-                break;
-            }
-
-            if !cursor.contains_key(key) {
-                cursor.insert(key.clone(), TomlValue::Table(TomlTable::new()));
-            }
-            match cursor.get_mut(key) {
-                Some(TomlValue::Table(next)) => {
-                    path_segments.push(PathSegment::Key(key.clone()));
-                    cursor = next;
-                }
-                Some(TomlValue::Array(arr)) => {
-                    if let Some(TomlValue::Table(last)) = arr.last_mut() {
-                        path_segments.push(PathSegment::ArrayLast(key.clone()));
-                        cursor = last;
-                    } else {
-                        return Err(self.err(format!("key `{key}` is not an array of tables")));
-                    }
-                }
-                _ => {
-                    return Err(self.err(format!("key `{key}` is not a table")));
-                }
-            }
-        }
-
-        self.array_tables.insert(keys.to_vec());
-        self.current_path = path_segments;
+        self.root
+            .header(&keys, is_array)
+            .map_err(|message| self.err(message))?;
+        self.current = keys;
         Ok(())
     }
 
     fn insert_into_current(&mut self, keys: &[String], value: TomlValue) -> Result<()> {
-        let mut cursor = &mut self.root;
-        for seg in &self.current_path {
-            match seg {
-                PathSegment::Key(k) => {
-                    let Some(TomlValue::Table(next)) = cursor.get_mut(k) else {
-                        return Err(self.err(format!("internal path error navigating `{k}`")));
-                    };
-                    cursor = next;
-                }
-                PathSegment::ArrayLast(k) => {
-                    let Some(TomlValue::Array(arr)) = cursor.get_mut(k) else {
-                        return Err(self.err(format!("internal path error navigating `[[{k}]]`")));
-                    };
-                    let Some(TomlValue::Table(last)) = arr.last_mut() else {
-                        return Err(self.err(format!("empty array table `[[{k}]]`")));
-                    };
-                    cursor = last;
-                }
-            }
-        }
-        insert_dotted(cursor, keys, value, self.line, self.column)
+        self.current
+            .iter()
+            .try_fold(&mut self.root, |table, key| table.below(key))
+            .and_then(|table| table.put(keys, value))
+            .map_err(|message| self.err(message))
     }
 
     fn parse_dotted_key(&mut self) -> Result<Vec<String>> {
@@ -441,6 +433,9 @@ impl TomlParser<'_> {
         loop {
             self.skip_inline_ws();
             let key = self.parse_single_key()?;
+            if keys.len() >= MAX_TOML_DEPTH {
+                return Err(self.too_deep());
+            }
             keys.push(key);
             self.skip_inline_ws();
             if self.peek() == Some(b'.') {
@@ -472,9 +467,7 @@ impl TomlParser<'_> {
 
     fn parse_value(&mut self, depth: usize) -> Result<TomlValue> {
         if depth >= MAX_TOML_DEPTH {
-            return Err(self.err(format!(
-                "maximum TOML nesting depth ({MAX_TOML_DEPTH}) exceeded"
-            )));
+            return Err(self.too_deep());
         }
         match self.peek() {
             Some(b'"') => {
@@ -537,10 +530,7 @@ impl TomlParser<'_> {
         let mut out = String::new();
         while let Some(b) = self.peek() {
             if multiline {
-                if b == b'"' && self.peek_n(1) == Some(b'"') && self.peek_n(2) == Some(b'"') {
-                    let _ = self.advance_byte();
-                    let _ = self.advance_byte();
-                    let _ = self.advance_byte();
+                if self.close_multiline(b'"', &mut out) {
                     return Ok(out);
                 }
             } else if b == b'"' {
@@ -633,10 +623,7 @@ impl TomlParser<'_> {
         let mut out = String::new();
         while let Some(b) = self.peek() {
             if multiline {
-                if b == b'\'' && self.peek_n(1) == Some(b'\'') && self.peek_n(2) == Some(b'\'') {
-                    let _ = self.advance_byte();
-                    let _ = self.advance_byte();
-                    let _ = self.advance_byte();
+                if self.close_multiline(b'\'', &mut out) {
                     return Ok(out);
                 }
             } else if b == b'\'' {
@@ -662,6 +649,24 @@ impl TomlParser<'_> {
             }
         }
         Err(self.err("unterminated TOML literal string"))
+    }
+
+    /// Passes the three quotes that close a multi-line string. Up to two more
+    /// right before them belong to the text.
+    fn close_multiline(&mut self, quote: u8, out: &mut String) -> bool {
+        if (0..3).any(|n| self.peek_n(n) != Some(quote)) {
+            return false;
+        }
+        for _ in 0..2 {
+            if self.peek_n(3) == Some(quote) {
+                out.push(char::from(quote));
+                let _ = self.advance_byte();
+            }
+        }
+        for _ in 0..3 {
+            let _ = self.advance_byte();
+        }
+        true
     }
 
     fn parse_unicode_escape(&mut self, digits: usize) -> Result<char> {
@@ -748,11 +753,11 @@ impl TomlParser<'_> {
 
     fn parse_inline_table(&mut self, depth: usize) -> Result<TomlValue> {
         let _ = self.advance_byte(); // '{'
-        let mut table = TomlTable::new();
+        let mut table = Open::new(Made::Header);
         self.skip_inline_ws();
         if self.peek() == Some(b'}') {
             let _ = self.advance_byte();
-            return Ok(TomlValue::Table(table));
+            return Ok(TomlValue::Table(table.close()));
         }
 
         loop {
@@ -764,8 +769,8 @@ impl TomlParser<'_> {
             }
             let _ = self.advance_byte();
             self.skip_inline_ws();
-            let val = self.parse_value(depth)?;
-            insert_dotted(&mut table, &keys, val, self.line, self.column)?;
+            let val = self.parse_value(depth + keys.len() - 1)?;
+            table.put(&keys, val).map_err(|message| self.err(message))?;
             self.skip_inline_ws();
             match self.peek() {
                 Some(b',') => {
@@ -778,50 +783,10 @@ impl TomlParser<'_> {
                 _ => return Err(self.err("expected `,` or `}` in TOML inline table")),
             }
         }
-        Ok(TomlValue::Table(table))
+        Ok(TomlValue::Table(table.close()))
     }
 }
 
 const fn is_bare_key_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-}
-
-fn insert_dotted(
-    mut table: &mut TomlTable,
-    keys: &[String],
-    value: TomlValue,
-    line: usize,
-    column: usize,
-) -> Result<()> {
-    let Some((last, parents)) = keys.split_last() else {
-        return Err(Error::TomlParse {
-            message: String::from("empty key path"),
-            line,
-            column,
-        });
-    };
-    for parent in parents {
-        if !table.contains_key(parent) {
-            table.insert(parent.clone(), TomlValue::Table(TomlTable::new()));
-        }
-        match table.get_mut(parent) {
-            Some(TomlValue::Table(next)) => table = next,
-            _ => {
-                return Err(Error::TomlParse {
-                    message: format!("key `{parent}` is already defined as a non-table"),
-                    line,
-                    column,
-                });
-            }
-        }
-    }
-    if table.contains_key(last) {
-        return Err(Error::TomlParse {
-            message: format!("duplicate key `{}`", keys.join(".")),
-            line,
-            column,
-        });
-    }
-    table.insert(last.clone(), value);
-    Ok(())
 }

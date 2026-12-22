@@ -198,6 +198,68 @@ max_bytes = 1_048_576
     let windows = parse_toml("\u{feff}a = \"\"\"x\r\ny\"\"\"\r\nb = 2 # c\r\n").unwrap();
     assert_eq!(windows.get("a").and_then(TomlValue::as_str), Some("x\r\ny"));
     assert_eq!(windows.get("b").and_then(TomlValue::as_integer), Some(2));
+
+    // Up to two quotes may stand right before the three that close.
+    let quotes = parse_toml("a = \"\"\"Say \"hi\"\"\"\"\nb = ''''x'''''\n").unwrap();
+    assert_eq!(
+        quotes.get("a").and_then(TomlValue::as_str),
+        Some("Say \"hi\"")
+    );
+    assert_eq!(quotes.get("b").and_then(TomlValue::as_str), Some("'x''"));
+}
+
+#[test]
+fn a_toml_table_is_defined_once() {
+    for bad in [
+        "a = {}\n[a]\n",
+        "a = []\n[[a]]\n",
+        "a.b = 1\n[a]\n",
+        "a = { b = 1 }\n[a.c]\n",
+        "a = { b = 1 }\na.c = 2\n",
+        "a = { b = { c = 1 }, b.d = 2 }\n",
+        "[a]\nb.c = 1\n[a.b]\n",
+        "[a.b]\n[a]\nb.c = 1\n",
+        "[a]\n[[a]]\n",
+        "[[a]]\n[a]\n",
+    ] {
+        assert!(parse_toml(bad).is_err(), "expected TOML error for: {bad:?}");
+    }
+    for good in [
+        "[a.b]\n[a]\nc = 1\n",
+        "a.b = 1\na.c = 2\n[a.d]\n",
+        "a = { b.c = 1, b.d = 2 }\n",
+        "[[a]]\n[a.b]\n[[a]]\n[a.b]\n",
+    ] {
+        assert!(parse_toml(good).is_ok(), "expected a table for: {good:?}");
+    }
+}
+
+#[test]
+fn toml_nesting_is_limited_however_it_is_written() {
+    let path = |parts: usize| vec!["a"; parts].join(".");
+    let nested = |open: &str, close: &str, depth: usize| {
+        format!(
+            "a = {}1{}\n",
+            open.repeat(depth - 1),
+            close.repeat(depth - 1)
+        )
+    };
+    for (depth, allowed) in [
+        (MAX_TOML_DEPTH, true),
+        (MAX_TOML_DEPTH + 1, false),
+        (200_000, false),
+    ] {
+        for (how, text) in [
+            ("key", format!("{} = 1\n", path(depth))),
+            ("header", format!("[{}]\n", path(depth))),
+            ("both", format!("[{}]\n{} = 1\n", path(9), path(depth - 9))),
+            ("inline key", format!("a = {{ {} = 1 }}\n", path(depth - 1))),
+            ("array", nested("[", "]", depth)),
+            ("inline table", nested("{ a = ", " }", depth)),
+        ] {
+            assert_eq!(parse_toml(&text).is_ok(), allowed, "{how} of {depth}");
+        }
+    }
 }
 
 #[test]

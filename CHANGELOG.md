@@ -6,6 +6,8 @@
 - `probe` now fails with exit 2 when a `tools/list` page carries a `resultType` other than `"complete"`, as `diff`, `lock` and `verify` already do for a saved snapshot. It used to merge the page into a complete catalog.
 - `verify` now reports a tool whose pinned digest changed when no other rule fires, for example after its `anyOf` branches were reordered or `additionalProperties: true` was spelled out. It used to print `UNCHANGED` and exit 0 beside two different digests. The new finding is `CHANGED_NEUTRAL`, so `--fail-on any`, the default for `verify`, exits 1. `diff` is unchanged.
 - `probe` ends the server's helper processes on systems that have no `kill` program. The fallback failed where `/bin/sh` is Dash, as on Debian and Ubuntu.
+- A TOML key or table name with very many parts is refused. It used to overflow the stack and crash.
+- A TOML file that defines the same table twice is refused, whether by a header, a dotted key or a value. Other readers refuse such a file, and scopedrift merged the two. A table below `[[name]]` may now follow each of them, and a text may end with quotes right before its closing `"""`.
 - TOML files may start with a byte order mark. A carriage return without a line feed is refused.
 - Text output and evidence claims count in plain words, such as `1 capture` and `3 findings`. The JSON fields are unchanged.
 
