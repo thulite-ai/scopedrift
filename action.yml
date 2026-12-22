@@ -88,7 +88,6 @@ runs:
         trap cleanup EXIT
 
         install_prebuilt() {
-          local tag="${GITHUB_ACTION_REF:-}"
           if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?$ ]]; then
             return 1
           fi
@@ -102,7 +101,6 @@ runs:
             *) return 1 ;;
           esac
 
-          local repo="${GITHUB_ACTION_REPOSITORY:-thulite-ai/scopedrift}"
           local stem="scopedrift-${tag}-${target}"
           local archive="${stem}.tar.gz"
           local base_url="https://github.com/${repo}/releases/download/${tag}"
@@ -135,12 +133,21 @@ runs:
           return 1
         }
 
+        # GitHub can leave GITHUB_ACTION_REF empty here, or give that of an action around this one.
+        # The folder of this action ends in OWNER/REPO/REF.
+        repo="${GITHUB_ACTION_REPOSITORY:-thulite-ai/scopedrift}"
+        tag="${GITHUB_ACTION_REF:-}"
+        if [[ "${GITHUB_ACTION_PATH:-}" =~ /_actions/([^/]+/[^/]+)/(.+)$ ]]; then
+          repo="${BASH_REMATCH[1]}"
+          tag="${BASH_REMATCH[2]%/}"
+        fi
+
         SCOPEDRIFT_BIN="$(command -v scopedrift || true)"
         # A tag names one version. Another one can give another verdict.
-        if [ -n "$SCOPEDRIFT_BIN" ] && [[ "${GITHUB_ACTION_REF:-}" =~ ^v[0-9] ]]; then
+        if [ -n "$SCOPEDRIFT_BIN" ] && [[ "$tag" =~ ^v[0-9] ]]; then
           INSTALLED="$("$SCOPEDRIFT_BIN" --version || true)"
-          if [ "$INSTALLED" != "scopedrift ${GITHUB_ACTION_REF#v}" ]; then
-            echo "scopedrift action: ${INSTALLED:-the scopedrift} on PATH is not ${GITHUB_ACTION_REF}, so the release is used" >&2
+          if [ "$INSTALLED" != "scopedrift ${tag#v}" ]; then
+            echo "scopedrift action: ${INSTALLED:-the scopedrift} on PATH is not ${tag}, so the release is used" >&2
             SCOPEDRIFT_BIN=""
           fi
         fi

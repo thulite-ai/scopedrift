@@ -991,7 +991,6 @@ echo 'echo scopedrift 1.2.3' > bin/scopedrift
 echo 'echo "$@" >> asked; exit 1' > bin/curl
 echo 'exit 0' > bin/cargo
 chmod +x bin/*
-touch Cargo.toml
 PATH="$PWD/bin:$PATH"
 WORK_DIR="$PWD"
 {}
@@ -1001,28 +1000,39 @@ echo "$SCOPEDRIFT_BIN""#,
     let installed = dir.path.join("bin/scopedrift").display().to_string();
     let built = dir.path.join("scopedrift-build/release/scopedrift");
     let built = built.display().to_string();
-    for (tag, used) in [
-        ("v1.2.3", &installed),
-        ("v1.2.4", &built),
-        ("v1", &built),
-        ("main", &installed),
-        ("", &installed),
+    // GitHub can leave the ref empty, or give that of another action. The folder has the real one.
+    for (folder, tag, used) in [
+        ("", "v1.2.3", &installed),
+        ("", "v1.2.4", &built),
+        ("", "v1", &built),
+        ("", "main", &installed),
+        ("", "", &installed),
+        ("_actions/thulite-ai/scopedrift/v1.2.4", "", &built),
+        ("_actions/thulite-ai/scopedrift/v1.2.4", "v1.2.3", &built),
+        (
+            "_actions/thulite-ai/scopedrift/v1.2.3",
+            "v1.2.4",
+            &installed,
+        ),
     ] {
+        let folder = dir.path.join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("Cargo.toml"), "").unwrap();
         let _ = fs::remove_file(dir.path.join("asked"));
         let out = Command::new("bash")
             .args(["-c", &script])
             .current_dir(&dir.path)
             .env("RUNNER_TEMP", &dir.path)
-            .env("GITHUB_ACTION_PATH", &dir.path)
+            .env("GITHUB_ACTION_PATH", &folder)
             .env("GITHUB_ACTION_REF", tag)
             .env_remove("GITHUB_ACTION_REPOSITORY")
             .output()
             .unwrap();
         assert!(out.status.success(), "{tag}: {out:?}");
         let text = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(text.trim(), used, "{tag}");
+        assert_eq!(text.trim(), used, "{tag} {}", folder.display());
         // There is no release for every machine, and none for a short tag.
-        if cfg!(target_arch = "x86_64") && tag == "v1.2.4" {
+        if cfg!(target_arch = "x86_64") && used == &built && tag != "v1" {
             let asked = fs::read_to_string(dir.path.join("asked")).unwrap();
             assert!(asked.contains("/download/v1.2.4/"), "{asked}");
         }
