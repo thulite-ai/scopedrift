@@ -353,9 +353,8 @@ fn verified_widening_witnesses_and_pattern_undecided() {
     let after = parse_catalog(after_json, FormatSelection::Explicit(InputFormat::Mcp)).unwrap();
     let report = diff_catalogs(&before, &after);
 
-    // Check enum widening witness (note: `tag` has `pattern` on sibling, so
-    // optional `tag` is omitted in synthesized object — wait: does `validate_value`
-    // only validate present properties? Let's verify!).
+    // The witness for the wider enum. The optional `tag` has a `pattern`, so
+    // the synthesized object leaves it out.
     let enum_f = report
         .findings
         .iter()
