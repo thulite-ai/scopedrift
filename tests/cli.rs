@@ -974,6 +974,61 @@ fn a_changed_contract_is_never_unchanged() {
     }
 }
 
+/// A tag of the action names one version, and an installed program can have another.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_action_runs_the_version_its_tag_names() {
+    let dir = TempDir::new("action");
+    let action = fs::read_to_string("action.yml").unwrap();
+    let start = action.find("        install_prebuilt() {").unwrap();
+    let end = action
+        .find("        EVIDENCE_FILE=\"$SD_EVIDENCE\"")
+        .unwrap();
+    let script = format!(
+        r#"set -euo pipefail
+mkdir -p bin
+echo 'echo scopedrift 1.2.3' > bin/scopedrift
+echo 'echo "$@" >> asked; exit 1' > bin/curl
+echo 'exit 0' > bin/cargo
+chmod +x bin/*
+touch Cargo.toml
+PATH="$PWD/bin:$PATH"
+WORK_DIR="$PWD"
+{}
+echo "$SCOPEDRIFT_BIN""#,
+        &action[start..end]
+    );
+    let installed = dir.path.join("bin/scopedrift").display().to_string();
+    let built = dir.path.join("scopedrift-build/release/scopedrift");
+    let built = built.display().to_string();
+    for (tag, used) in [
+        ("v1.2.3", &installed),
+        ("v1.2.4", &built),
+        ("v1", &built),
+        ("main", &installed),
+        ("", &installed),
+    ] {
+        let _ = fs::remove_file(dir.path.join("asked"));
+        let out = Command::new("bash")
+            .args(["-c", &script])
+            .current_dir(&dir.path)
+            .env("RUNNER_TEMP", &dir.path)
+            .env("GITHUB_ACTION_PATH", &dir.path)
+            .env("GITHUB_ACTION_REF", tag)
+            .env_remove("GITHUB_ACTION_REPOSITORY")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{tag}: {out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.trim(), used, "{tag}");
+        // There is no release for every machine, and none for a short tag.
+        if cfg!(target_arch = "x86_64") && tag == "v1.2.4" {
+            let asked = fs::read_to_string(dir.path.join("asked")).unwrap();
+            assert!(asked.contains("/download/v1.2.4/"), "{asked}");
+        }
+    }
+}
+
 /// Writing an output must not cost the user a catalog, or another output.
 #[test]
 fn an_output_never_replaces_an_input_or_another_output() {

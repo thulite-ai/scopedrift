@@ -38,7 +38,7 @@ inputs:
     required: false
     default: ""
   fail-on:
-    description: "Policy threshold: widening, description, or any"
+    description: "Policy threshold: widening, description, or any. The default is widening for mode=verify too, where the command line defaults to any"
     required: false
     default: "widening"
   explain:
@@ -135,10 +135,16 @@ runs:
           return 1
         }
 
-        SCOPEDRIFT_BIN=""
-        if command -v scopedrift >/dev/null 2>&1; then
-          SCOPEDRIFT_BIN="$(command -v scopedrift)"
-        elif install_prebuilt; then
+        SCOPEDRIFT_BIN="$(command -v scopedrift || true)"
+        # A tag names one version. Another one can give another verdict.
+        if [ -n "$SCOPEDRIFT_BIN" ] && [[ "${GITHUB_ACTION_REF:-}" =~ ^v[0-9] ]]; then
+          INSTALLED="$("$SCOPEDRIFT_BIN" --version || true)"
+          if [ "$INSTALLED" != "scopedrift ${GITHUB_ACTION_REF#v}" ]; then
+            echo "scopedrift action: ${INSTALLED:-the scopedrift} on PATH is not ${GITHUB_ACTION_REF}, so the release is used" >&2
+            SCOPEDRIFT_BIN=""
+          fi
+        fi
+        if [ -n "$SCOPEDRIFT_BIN" ] || install_prebuilt; then
           :
         elif [ -n "${GITHUB_ACTION_PATH:-}" ] && [ -f "${GITHUB_ACTION_PATH}/Cargo.toml" ]; then
           echo "scopedrift action: prebuilt release unavailable; building offline from action source" >&2

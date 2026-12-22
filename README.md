@@ -154,7 +154,7 @@ $ echo $?
 
 ## Pull-request CI (blocking self-waivers)
 
-Add [`action.yml`](action.yml) in 3 lines. It downloads the `SHA256SUMS`-verified release binary (falling back to an offline source build if unavailable), auto-derives the PR git range, and emits inline `::error` annotations on findings:
+Add [`action.yml`](action.yml) in 3 lines. It downloads the `SHA256SUMS`-verified release binary (falling back to an offline source build if unavailable), auto-derives the PR git range, and emits inline `::error` annotations on findings. With a tag such as `v0.3.0`, a `scopedrift` on `PATH` is used only when it has that version. With a branch or a commit, one on `PATH` is used as it is. `fail-on` defaults to `widening` in every mode, also for `mode: verify`, where the command line defaults to `any`:
 
 ```yaml
 - uses: thulite-ai/scopedrift@v0.3.0
