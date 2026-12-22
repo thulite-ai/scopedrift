@@ -142,7 +142,7 @@ Because MCP tool names are unique only per server, aggregating multiple servers 
 
 ```console
 $ scopedrift audit-fleet examples/quick-demo/server-fs.json examples/quick-demo/server-net.json
-scopedrift audit-fleet: FAIL (2 servers, 3 tools, 2 finding(s))
+scopedrift audit-fleet: FAIL (2 servers, 3 tools, 2 findings)
 
 [NAME_COLLISION] tool `read_file` is exposed by multiple servers (server-fs, server-net); aggregation risks silent shadowing
 [READ_EGRESS_PAIR] [heuristic] cross-server exfiltration pair: `server-fs:read_file` (local/private reader) + `server-net:http_post` (external/open-world egress)

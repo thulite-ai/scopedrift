@@ -10,7 +10,7 @@ use crate::cross::FleetReport;
 use crate::diff::{DiffReport, FailOn, Finding};
 use crate::json::{JsonNumber, JsonValue, write_json_string_visible};
 use crate::probe::{PROBE_NON_CLAIMS, ProbeReport};
-use crate::render::{VERSION, render_diff_json};
+use crate::render::{VERSION, counted, render_diff_json};
 use crate::sign::sha256_bytes_hex;
 use crate::witness::WitnessStatus;
 
@@ -107,25 +107,7 @@ impl Evidence {
             .filter(|w| w.status == WitnessStatus::Verified)
             .count();
 
-        let mut claims = vec![if violations == 0 {
-            format!("no unwaived finding violates the fail-on policy `{fail_on}`")
-        } else {
-            format!("{violations} unwaived finding(s) violate the fail-on policy `{fail_on}`")
-        }];
-        claims.push(String::from(
-            "both catalogs parsed completely with no pending pagination cursor",
-        ));
-        if verified > 0 {
-            claims.push(format!(
-                "{verified} widening witness(es) rejected by the before schema and accepted by the after schema"
-            ));
-        }
-
-        if command == "check-attenuation" {
-            claims.push(String::from(
-                "compared the child's declared capabilities against the parent without waivers",
-            ));
-        }
+        let claims = diff_claims(command, fail_on, violations, verified);
         let side = |format: &str, digest: &str, tools: usize| {
             object(vec![
                 ("catalog_sha256", text(digest)),
@@ -311,7 +293,10 @@ impl Evidence {
             exit_code: u8::from(failed),
             subjects: Vec::new(),
             claims: vec![if failed {
-                format!("{} cross-server finding(s) detected", report.findings.len())
+                format!(
+                    "{} detected",
+                    counted(report.findings.len(), "cross-server finding")
+                )
             } else {
                 String::from(
                     "no cross-server name collision, look-alike name, or read and egress pair detected",
@@ -413,6 +398,33 @@ impl Evidence {
         out.push_str("\n}\n");
         out
     }
+}
+
+/// What a finished comparison established, in the order a reader needs it.
+fn diff_claims(command: &str, fail_on: FailOn, violations: usize, verified: usize) -> Vec<String> {
+    let mut claims = vec![if violations == 0 {
+        format!("no unwaived finding violates the fail-on policy `{fail_on}`")
+    } else {
+        format!(
+            "the fail-on policy `{fail_on}` refuses {}",
+            counted(violations, "unwaived finding")
+        )
+    }];
+    claims.push(String::from(
+        "both catalogs parsed completely with no pending pagination cursor",
+    ));
+    if verified > 0 {
+        claims.push(format!(
+            "{} rejected by the before schema and accepted by the after schema",
+            counted(verified, "widening witness")
+        ));
+    }
+    if command == "check-attenuation" {
+        claims.push(String::from(
+            "compared the child's declared capabilities against the parent without waivers",
+        ));
+    }
+    claims
 }
 
 fn comparison_non_claims(command: &str) -> Vec<&'static str> {

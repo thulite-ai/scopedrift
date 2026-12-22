@@ -45,7 +45,7 @@ for (const { id, before, after, expect } of presets) {
   assert.notEqual(evidence.non_claims.length, 0, id);
   assert.equal((await compare({ before, after })).evidence, result.evidence, `${id}: not deterministic`);
 
-  console.log(`ok  ${id}: exit ${result.exitCode}, ${findings.length} finding(s), ${verified.length} verified witness(es)`);
+  console.log(`ok  ${id}: exit ${result.exitCode}, findings ${findings.length}, verified witnesses ${verified.length}`);
   for (const f of verified) {
     const { example } = f.witness;
     console.log(`      ${f.path}: ${example.length > 72 ? `${example.slice(0, 72)}...` : example}`);

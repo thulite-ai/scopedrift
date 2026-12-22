@@ -892,6 +892,20 @@ pub fn render_probe_human(report: &ProbeReport, explain: bool) -> String {
     render_probe_human_styled(report, explain, false)
 }
 
+/// `1 run`, `2 runs`, `2 matches`, `2 entries`.
+pub(crate) fn counted(n: impl std::fmt::Display, what: &str) -> String {
+    let n = n.to_string();
+    if n == "1" {
+        return format!("1 {what}");
+    }
+    let (stem, end) = match what.strip_suffix('y') {
+        Some(stem) => (stem, "ies"),
+        None if what.ends_with(['s', 'h', 'x']) => (what, "es"),
+        None => (what, "s"),
+    };
+    format!("{n} {stem}{end}")
+}
+
 /// Renders a human-readable report for `scopedrift probe`, collapsing identical
 /// repeated divergences and labeling each side by client identity.
 #[must_use]
@@ -905,13 +919,13 @@ pub fn render_probe_human_styled(report: &ProbeReport, explain: bool, color: boo
     };
     let _ = writeln!(
         out,
-        "scopedrift probe: {status} ({} capture(s), {} in baseline, {} page(s))",
-        report.captures.len(),
+        "scopedrift probe: {status} ({}, {} in baseline, {})",
+        counted(report.captures.len(), "capture"),
         format_count(
             report.baseline.catalog.tools.len(),
             report.baseline.catalog.format
         ),
-        report.baseline.pages_fetched
+        counted(report.baseline.pages_fetched, "page")
     );
     if let Some(name) = &report.baseline.server_name {
         let ver = report
@@ -1147,10 +1161,10 @@ pub fn render_fleet_human_styled(report: &FleetReport, color: bool) -> String {
     };
     let _ = writeln!(
         out,
-        "scopedrift audit-fleet: {status} ({} servers, {} tools, {} finding(s))",
-        report.server_count,
-        report.total_tools,
-        report.findings.len()
+        "scopedrift audit-fleet: {status} ({}, {}, {})",
+        counted(report.server_count, "server"),
+        counted(report.total_tools, "tool"),
+        counted(report.findings.len(), "finding")
     );
     if report.findings.is_empty() {
         out.push_str("\nNo cross-server collisions, confusables, or read+egress pairs detected.\n");
