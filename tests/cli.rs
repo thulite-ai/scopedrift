@@ -965,6 +965,18 @@ fn an_output_never_replaces_an_input_or_another_output() {
         assert!(err.contains("usage error"), "{line}: {err}");
         assert_eq!(files(), before, "{line}");
     }
+    // The catalog can also come from a file through stdin.
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new(BIN)
+            .args(["diff", "-", "b.json", "--evidence", "a.json"])
+            .current_dir(&dir.path)
+            .stdin(fs::File::open(dir.path.join("a.json")).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(files(), before);
+    }
     // `-` is stdout.
     assert_eq!(run("lock a.json -o -").stdout, run("lock a.json").stdout);
     assert_eq!(files(), before);

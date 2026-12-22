@@ -984,8 +984,11 @@ fn check_outputs<'a>(
     outputs: &[(&str, Option<&Path>)],
     sinks: &OutputSinks,
 ) -> Result<()> {
+    // The catalog may come from a file through stdin, as in `lock - -o x < x`.
+    let stdin = Path::new("/dev/stdin");
     let mut taken: Vec<(PathBuf, String)> = inputs
         .into_iter()
+        .map(|path| if path == Path::new("-") { stdin } else { path })
         .filter_map(|path| Some((file_id(path)?, String::from("is an input file"))))
         .collect();
     let reports = [
