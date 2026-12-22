@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -15,8 +19,11 @@ jobs:
   linux:
     name: Linux x86_64
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup show active-toolchain
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
@@ -28,8 +35,11 @@ jobs:
   wasm-lab:
     name: Browser lab (wasm32-wasip1)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup target add wasm32-wasip1
       - run: cargo clippy --manifest-path examples/wasm-lab/Cargo.toml --target wasm32-wasip1 --target-dir target/wasm-lab --locked -- -D warnings
       - run: sh examples/wasm-lab/build.sh
@@ -38,8 +48,11 @@ jobs:
   macos:
     name: macOS arm64
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup show active-toolchain
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked

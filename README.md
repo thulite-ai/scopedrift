@@ -165,7 +165,7 @@ Add [`action.yml`](action.yml) in 3 lines — it downloads the `SHA256SUMS`-veri
 For waiver enforcement and GitHub Code Scanning SARIF upload, read waivers from the **base** commit with `waivers-from-base` so a pull request cannot approve its own widening:
 
 ```yaml
-- uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
   with:
     fetch-depth: 0
 - uses: thulite-ai/scopedrift@v0.2.1
