@@ -9,6 +9,7 @@
 
 mod regression;
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -41,14 +42,23 @@ const EXIT_CLEAN: u8 = 0;
 const EXIT_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
-    let args: Result<Vec<String>> = std::env::args_os()
-        .skip(1)
+    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let args: Result<Vec<String>> = raw
+        .iter()
         .map(|arg| {
-            arg.into_string().map_err(|raw| {
-                Error::Usage(format!("argument `{}` is not valid UTF-8", raw.display()))
+            arg.to_str().map(str::to_owned).ok_or_else(|| {
+                Error::Usage(format!("argument `{}` is not valid UTF-8", arg.display()))
             })
         })
         .collect();
+    let args = args.inspect_err(|err| {
+        // A path that is not UTF-8 never got a report, so its word can be empty here.
+        let words = raw.iter().map(|arg| arg.to_str().unwrap_or_default());
+        let words: Vec<String> = words.map(str::to_owned).collect();
+        if let [command, rest @ ..] = words.as_slice() {
+            retire_reports(command, rest, err);
+        }
+    });
     match args.and_then(|args| run(&args)) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {

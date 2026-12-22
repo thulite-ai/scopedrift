@@ -1100,6 +1100,22 @@ fn a_refused_command_line_retires_older_reports() {
         assert!(text.contains(r#""error": "#), "{text}");
         assert!(stored(&sarif).contains(r#""executionSuccessful": false"#));
     }
+    // An argument that is not UTF-8 is refused before any option is read.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let good = run_cli(&[&["diff", catalog, catalog], &reports[..]].concat());
+        assert_eq!(good.status.code(), Some(0), "{good:?}");
+        let out = Command::new(BIN)
+            .args(["diff", catalog])
+            .arg(std::ffi::OsStr::from_bytes(b"odd\xff"))
+            .args(reports)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(stored(&evidence).contains(r#""outcome": "unknown""#));
+        assert!(stored(&sarif).contains(r#""executionSuccessful": false"#));
+    }
     // The refused words can name a file that this tool never wrote, or belong to the server.
     let theirs = "{\n  \"schema\": \"thulite-evidence-v1\",\n  \"tool\": \"toolmark\",\n";
     let theirs = dir.write("theirs.json", theirs);
