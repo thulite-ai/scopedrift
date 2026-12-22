@@ -4,7 +4,9 @@ use std::fmt::Write as _;
 
 use crate::cross::{FleetFinding, FleetReport};
 use crate::diff::{DiffReport, FailOn, Finding, FindingKind, Severity, StaleWaiver};
-use crate::json::{JsonValue, is_display_hazard, parse_json, write_json_string_visible};
+use crate::json::{
+    JsonValue, is_display_hazard, parse_json, starts_log_command, write_json_string_visible,
+};
 use crate::lockfile::{LOCKFILE_FORMAT, Lockfile};
 use crate::model::InputFormat;
 use crate::probe::{EquivocationDelta, PROBE_NON_CLAIMS, ProbeReport};
@@ -566,15 +568,21 @@ fn write_compact_json_value(out: &mut String, value: &JsonValue) {
 /// ESC), C1 control characters (`U+0080..=U+009F`), and bidi or invisible
 /// characters so hostile tool names, paths, descriptions, or values cannot
 /// inject ANSI escape sequences, forge terminal log lines, or reorder text.
+/// Also escapes the start of a command that a CI runner reads in its log, such
+/// as `##[error]`, or `::error::` with nothing visible before it.
 #[must_use]
 pub fn sanitize_terminal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+    let mut first = true;
+    for (at, ch) in text.char_indices() {
+        let rest = &text[at..];
+        let command = starts_log_command(rest) || (first && rest.starts_with("::"));
+        first &= !ch.is_ascii_graphic();
         match ch {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7F => {
+            c if command || (c as u32) < 0x20 || c as u32 == 0x7F => {
                 let _ = write!(out, "\\x{:02X}", c as u32);
             }
             c if is_display_hazard(c) => {

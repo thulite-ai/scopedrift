@@ -288,8 +288,19 @@ pub const fn is_display_hazard(ch: char) -> bool {
     matches!(ch as u32, 0x7F..=0x9F | 0x2028 | 0x2029) || is_invisible(ch)
 }
 
+/// True if `rest` starts a command that a CI runner obeys anywhere in a log
+/// line, such as `##[error]` or `##vso[`. Characters that are not ASCII do not
+/// count, since a runner may skip invisible ones.
+pub(crate) fn starts_log_command(rest: &str) -> bool {
+    rest.strip_prefix('#').is_some_and(|rest| {
+        let mut chars = rest.chars().filter(char::is_ascii);
+        chars.next() == Some('#') && chars.find(|c| !c.is_ascii_alphabetic()) == Some('[')
+    })
+}
+
 /// Like [`write_json_string`], but also escapes every [`is_display_hazard`]
-/// character so a report cannot be visually reordered or hide text.
+/// character so a report cannot be visually reordered or hide text, and the
+/// start of a command in a CI log.
 ///
 /// The result parses to the same string. Digests always use
 /// [`write_json_string`].
@@ -299,16 +310,18 @@ pub fn write_json_string_visible(s: &str, out: &mut String) {
     out.push_str(&visible_json(&plain));
 }
 
-/// Writes a finished JSON document so that a terminal can show it safely.
+/// Writes a finished JSON document so that a terminal or a CI log can show it
+/// safely.
 ///
-/// Every [`is_display_hazard`] character becomes a `\u` escape. In valid JSON
-/// such a character can only stand inside a string, so the result parses to the
-/// same value. Its bytes differ, so a digest needs the original text.
+/// Every [`is_display_hazard`] character becomes a `\u` escape, and so does the
+/// `#` that starts a command such as `##[error]`. In valid JSON such a character
+/// can only stand inside a string, so the result parses to the same value. Its
+/// bytes differ, so a digest needs the original text.
 #[must_use]
 pub fn visible_json(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
-    for ch in json.chars() {
-        if is_display_hazard(ch) {
+    for (at, ch) in json.char_indices() {
+        if is_display_hazard(ch) || starts_log_command(&json[at..]) {
             for unit in ch.encode_utf16(&mut [0; 2]) {
                 let _ = write!(out, "\\u{unit:04x}");
             }

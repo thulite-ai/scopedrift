@@ -928,6 +928,51 @@ fn receipts_and_reports_escape_hidden_and_bidi_characters() {
     assert_eq!(finding.get("tool").unwrap().as_str(), Some(hostile));
 }
 
+/// GitHub obeys `::error::` at the start of a log line and `##[error]` anywhere
+/// in it. Azure Pipelines obeys `##vso[...]` anywhere.
+#[test]
+fn a_catalog_cannot_give_orders_to_a_ci_runner() {
+    let tmp = TempDir::new("orders");
+    let hostile = "::error::a ##[add-mask]b #\u{AD}#[debug]c ##vso[task.setvariable variable=d]e";
+    let name = quoted(hostile);
+    let before = tmp.write(
+        "b.json",
+        &format!(
+            r#"{{"tools":[{{"name":{name},"description":"a","inputSchema":{{"type":"object","properties":{{{name}:{{"type":"string","maxLength":4}}}}}}}}]}}"#
+        ),
+    );
+    let after = tmp.write(
+        "a.json",
+        &format!(
+            r#"{{"tools":[{{"name":{name},"description":{name},"inputSchema":{{"type":"object","properties":{{{name}:{{"type":"string","maxLength":9}}}}}}}}]}}"#
+        ),
+    );
+    let fleet = format!("##[add-mask]f={after}");
+    let mut outputs = Vec::new();
+    for args in [
+        &["diff", &before, &after, "--explain"][..],
+        &["diff", &before, &after, "--json"],
+        &["check-attenuation", &before, &after],
+        &["audit-fleet", &fleet, &before],
+        &["diff", hostile, &after],
+    ] {
+        outputs.push(run_in(&tmp.0, args));
+    }
+    assert_eq!(outputs[1].status.code(), Some(1));
+    let report = json(&String::from_utf8_lossy(&outputs[1].stdout));
+    assert!(report.to_canonical_json().contains("##[add-mask]b"));
+    for out in outputs {
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        let text = text.replace('\u{AD}', "");
+        assert!(text.contains("add-mask"), "{text}");
+        assert!(
+            !text.lines().any(|line| line.trim().starts_with("::")),
+            "{text}"
+        );
+        assert!(!text.contains("##[") && !text.contains("##vso["), "{text}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn non_utf8_arguments_are_a_usage_error() {
