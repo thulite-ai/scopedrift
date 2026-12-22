@@ -92,7 +92,7 @@ reason = "Approved 4096-byte path limit in PR #42"
 - `scopedrift lock tools.json -o scopedrift.lock --sign-key ~/.ssh/ci_ed25519` writes `scopedrift.lock` and a detached OpenSSH signature `scopedrift.lock.sig` (namespace `scopedrift-lock`, delegated to `ssh-keygen -Y sign`). The signed bytes are the bytes written, passed over stdin; if signing fails neither file is touched. Paths starting with `-` are refused.
 - `scopedrift verify - --lock scopedrift.lock --sig scopedrift.lock.sig --allowed-signers allowed_signers --principal ci@example.com` verifies the signature via `ssh-keygen -Y verify` before checking catalog integrity.
 - Alternatively, pin the raw lockfile bytes out of band with `--expect-lock-sha256 <64-hex>`.
-- Digests cover numbers by value: `1`, `1.0` and `1e0` are the same. Integers beyond 2^127 and decimals with more than 17 significant digits are read as 64-bit floats, so two that round to the same float share a digest.
+- Digests cover numbers by value: `1`, `1.0` and `1e0` are the same. Integers beyond 2^127 and decimals with more than 17 significant digits are read as 64-bit floats, so two with the same nearest float share a digest.
 
 ## Constructive widening witnesses (default & `--explain`)
 
