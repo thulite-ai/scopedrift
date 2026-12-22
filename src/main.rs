@@ -980,6 +980,15 @@ fn file_id(path: &Path) -> Option<PathBuf> {
         Ok(meta) if meta.is_file() => fs::canonicalize(path).ok(),
         Ok(_) => None,
         Err(_) => {
+            // A link to a file that is not there yet names that file. Linux follows 40 links.
+            let mut path = path.to_path_buf();
+            for _ in 0..40 {
+                let Ok(target) = fs::read_link(&path) else {
+                    break;
+                };
+                path.pop();
+                path.push(target);
+            }
             let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
             let folder = fs::canonicalize(folder.unwrap_or(Path::new("."))).ok()?;
             Some(folder.join(path.file_name()?))

@@ -1055,6 +1055,15 @@ fn an_output_never_replaces_an_input_or_another_output() {
         assert_eq!(out.status.code(), Some(2), "{out:?}");
         assert_eq!(files(), before);
     }
+    // Both names lead to one file that is not there yet.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../new", dir.path.join("sub/link")).unwrap();
+        std::os::unix::fs::symlink("sub/link", dir.path.join("link")).unwrap();
+        let out = run("diff a.json a.json --sarif new --evidence link");
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(files(), before);
+    }
     // `-` is stdout.
     assert_eq!(run("lock a.json -o -").stdout, run("lock a.json").stdout);
     assert_eq!(files(), before);
