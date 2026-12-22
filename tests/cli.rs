@@ -1064,6 +1064,16 @@ fn an_output_never_replaces_an_input_or_another_output() {
         assert_eq!(out.status.code(), Some(2), "{out:?}");
         assert_eq!(files(), before);
     }
+    // A name can start with a dash when it is part of the option.
+    let odd = dir.path.join("-x");
+    for line in [
+        "lock a.json --output=-x",
+        "diff a.json a.json --evidence=-x",
+        "diff a.json a.json --sarif ./-x",
+    ] {
+        assert_eq!(run(line).status.code(), Some(0), "{line}");
+        fs::remove_file(&odd).unwrap();
+    }
     // `-` is stdout.
     assert_eq!(run("lock a.json -o -").stdout, run("lock a.json").stdout);
     assert_eq!(files(), before);

@@ -1095,13 +1095,13 @@ fn take_option<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<Option<
     Ok(None)
 }
 
-/// The path an output option names. A word that starts with `-` is the next option, so the
-/// path was left out; `./-x` names a file that is really called `-x`.
+/// The path an output option names. A word of its own that starts with `-` is the next option,
+/// so the path was left out. `--evidence=-x` and `--evidence ./-x` name a file called that.
 fn take_output<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<Option<(&'a str, usize)>> {
     match take_option(args, idx, flag)? {
-        Some((path, _)) if path.is_empty() || path.starts_with('-') => Err(Error::Usage(format!(
-            "option `{flag}` requires a file to write"
-        ))),
+        Some((path, step)) if path.is_empty() || (step == 2 && path.starts_with('-')) => Err(
+            Error::Usage(format!("option `{flag}` requires a file to write")),
+        ),
         found => Ok(found),
     }
 }
