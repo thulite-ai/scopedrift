@@ -1094,11 +1094,12 @@ fn overlapping_one_of_removal_fails_both_cli_gates_with_a_verified_input() {
 
 #[test]
 fn a2a_cli_diff_lock_verify_and_attenuation_report_the_same_drift() {
+    const CHILD: &str = "child 5%#é";
     let tmp = TempDir::new("agent");
     let parent = r#"{"name":"desk","url":"https://desk.example.org","security":[{"key":[]}],"skills":[{"id":"ask"}]}"#;
     let child = r#"{"name":"desk","url":"https://other.example.org","skills":[{"id":"ask"},{"id":"edit"}]}"#;
     tmp.write("parent", parent);
-    tmp.write("child", child);
+    tmp.write(CHILD, child);
     let cli = |args: &[&str], expected| {
         let out = run_in(&tmp.0, args);
         assert_eq!(
@@ -1113,9 +1114,9 @@ fn a2a_cli_diff_lock_verify_and_attenuation_report_the_same_drift() {
     cli(&["verify", "--lock", "agent.lock", "parent"], 0);
     let mut previous = None;
     for args in [
-        &["diff", "parent", "child"][..],
-        &["verify", "--lock", "agent.lock", "child", "--format", "a2a"],
-        &["check-attenuation", "--format", "auto", "parent", "child"],
+        &["diff", "parent", CHILD][..],
+        &["verify", "--lock", "agent.lock", CHILD, "--format", "a2a"],
+        &["check-attenuation", "--format", "auto", "parent", CHILD],
     ] {
         let mut full = args.to_vec();
         full.extend(["--json", "--sarif", "out.sarif", "--evidence", "ev.json"]);
@@ -1143,6 +1144,8 @@ fn a2a_cli_diff_lock_verify_and_attenuation_report_the_same_drift() {
                 .iter()
                 .all(|r| r.get("ruleId").unwrap().as_str() == Some("CAPABILITY_WIDENED"))
         );
+        let uri = r#""artifactLocation":{"uri":"child%205%25%23%C3%A9"}"#;
+        assert!(results.iter().all(|r| r.to_canonical_json().contains(uri)));
         let findings = report.get("findings").unwrap();
         if let Some(prior) = previous {
             assert_eq!(findings, &prior);

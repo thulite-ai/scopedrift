@@ -278,14 +278,14 @@ fn run_comparison(command: &str, args: &[String]) -> Result<u8> {
         if let Some(path) = &export_tests {
             regression::export(path, &report, &before_cat, &after_cat)?;
         }
-        let uri = if after_arg == "-" {
+        let artifact = if after_arg == "-" {
             None
         } else {
             Some(after_arg.as_str())
         };
         let evidence =
             Evidence::for_diff(command, &report, fail_on).with_subjects(subjects.iter().cloned());
-        emit_diff_report(command, &report, fail_on, &sinks, uri, &evidence)
+        emit_diff_report(command, &report, fail_on, &sinks, artifact, &evidence)
     })
 }
 
@@ -540,7 +540,7 @@ fn run_verify(args: &[String]) -> Result<u8> {
             apply_waivers(&mut report, &waivers);
         }
 
-        let uri = if input_arg == "-" {
+        let artifact = if input_arg == "-" {
             None
         } else {
             Some(input_arg.as_str())
@@ -563,7 +563,7 @@ fn run_verify(args: &[String]) -> Result<u8> {
                     JsonValue::String(namespace.clone()),
                 );
         }
-        emit_diff_report("verify", &report, fail_on, &sinks, uri, &evidence)
+        emit_diff_report("verify", &report, fail_on, &sinks, artifact, &evidence)
     })
 }
 
@@ -937,13 +937,13 @@ fn emit_diff_report(
     report: &scopedrift::DiffReport,
     fail_on: FailOn,
     sinks: &OutputSinks,
-    artifact_uri: Option<&str>,
+    artifact_path: Option<&str>,
     evidence: &Evidence,
 ) -> Result<u8> {
     if let Some(path) = &sinks.sarif_path {
         write_file_bytes(
             path,
-            render_diff_sarif(command, report, fail_on, artifact_uri).as_bytes(),
+            render_diff_sarif(command, report, fail_on, artifact_path).as_bytes(),
         )?;
     }
     write_evidence(sinks, evidence)?;

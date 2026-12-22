@@ -738,6 +738,23 @@ fn write_json_stale_waiver(out: &mut String, s: &StaleWaiver, comma: bool) {
     }
 }
 
+/// A path as a URI reference, so that a space, `#` or `%` in a name keeps its
+/// meaning. A double slash at the start must not name a host.
+fn path_uri(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for (at, byte) in path.bytes().enumerate() {
+        if byte.is_ascii_alphanumeric()
+            || b"-_.~".contains(&byte)
+            || (byte == b'/' && !(at == 0 && path.starts_with("//")))
+        {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 /// Renders a SARIF 2.1.0 document for a completed catalog comparison.
 #[must_use]
 #[allow(
@@ -748,9 +765,9 @@ pub fn render_diff_sarif(
     command: &str,
     report: &DiffReport,
     fail_on: FailOn,
-    artifact_uri: Option<&str>,
+    artifact_path: Option<&str>,
 ) -> String {
-    let uri = artifact_uri.unwrap_or("tools.json");
+    let uri = path_uri(artifact_path.unwrap_or("tools.json"));
     let mut out = String::new();
     out.push_str("{\n");
     out.push_str("  \"$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\",\n");
@@ -837,7 +854,7 @@ pub fn render_diff_sarif(
             out.push_str("            {\n");
             out.push_str("              \"physicalLocation\": {\n");
             out.push_str("                \"artifactLocation\": {\n");
-            write_kv_str(&mut out, 18, "uri", uri, false);
+            write_kv_str(&mut out, 18, "uri", &uri, false);
             out.push_str("                }\n");
             out.push_str("              }\n");
             out.push_str("            }\n");
