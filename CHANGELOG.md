@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 · 2026-12-22
 
 - Hostile text is found wherever it stands in a tool. The check used to read descriptions, defaults and similar places. Instructions in a `pattern`, in a new `required` name or in a value of the wrong type, such as `"title": ["..."]`, passed with exit 0, and many of them were printed as `UNCHANGED`.
 - A keyword with a value of the wrong type, such as `"maxLength": "10"`, fails closed like an unknown keyword. Adding, changing or removing one used to be left out of the report.

@@ -2,13 +2,13 @@
 
 An update to `read_file` makes `dry_run` optional. Which requests can the tool now accept? Scopedrift compares MCP tool definitions and shows a request that crosses the old boundary.
 
-[Download v0.2.1](https://github.com/thulite-ai/scopedrift/releases/tag/v0.2.1) · [crates.io](https://crates.io/crates/scopedrift) · Linux x86-64 · macOS arm64 and x86-64
+[Download v0.3.0](https://github.com/thulite-ai/scopedrift/releases/tag/v0.3.0) · [crates.io](https://crates.io/crates/scopedrift) · Linux x86-64 · macOS arm64 and x86-64
 
-**New in 0.2.1** · [Save and replay schema regressions](#save-and-replay-schema-regressions)
+**New in 0.3.0** · [Hostile text is found wherever it stands in a tool](CHANGELOG.md)
 
 ## First run
 
-Run this in the [v0.2.1 source tree](https://github.com/thulite-ai/scopedrift/tree/v0.2.1) with Rust installed.
+Run this in the [v0.3.0 source tree](https://github.com/thulite-ai/scopedrift/tree/v0.3.0) with Rust installed.
 
 ```sh
 cargo run --release --locked --offline -- diff examples/quick-demo/before.json examples/quick-demo/after.json
@@ -62,7 +62,7 @@ Every `witness (verified)` payload is self-checked against `scopedrift`'s intern
 
 ## Save and replay schema regressions
 
-In the 0.2.1 source tree, export verified input and output examples to a new file. The sample diff still exits 1. Both replays should exit 0.
+In the 0.3.0 source tree, export verified input and output examples to a new file. The sample diff still exits 1. Both replays should exit 0.
 
 ```sh
 cargo run --locked --offline -- diff examples/quick-demo/before.json examples/quick-demo/after.json --export-tests tests.json
@@ -157,7 +157,7 @@ $ echo $?
 Add [`action.yml`](action.yml) in 3 lines. It downloads the `SHA256SUMS`-verified release binary (falling back to an offline source build if unavailable), auto-derives the PR git range, and emits inline `::error` annotations on findings:
 
 ```yaml
-- uses: thulite-ai/scopedrift@v0.2.1
+- uses: thulite-ai/scopedrift@v0.3.0
   with:
     path: agent/tools.json
 ```
@@ -168,7 +168,7 @@ For waiver enforcement and GitHub Code Scanning SARIF upload, read waivers from 
 - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
   with:
     fetch-depth: 0
-- uses: thulite-ai/scopedrift@v0.2.1
+- uses: thulite-ai/scopedrift@v0.3.0
   with:
     path: agent/tools.json
     waivers-from-base: agent/scopedrift-waivers.toml
