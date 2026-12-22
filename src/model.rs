@@ -5,6 +5,7 @@ use std::fmt;
 
 use crate::error::{Error, Result};
 use crate::json::{JsonNumber, JsonValue, parse_json};
+use crate::refs::{KeywordShape, keyword_shape};
 use crate::sha256::Sha256;
 
 /// Supported catalog input formats.
@@ -682,8 +683,9 @@ pub fn compute_catalog_digest<'a>(entries: impl IntoIterator<Item = (&'a str, &'
 /// Canonicalizes a JSON Schema value so semantically order-independent fields
 /// (`required`, `enum`, union `type` arrays, object keys) are normalized.
 ///
-/// Instance data (`const`, `default`, `examples` and `enum` members) is kept
-/// verbatim: array order inside it is significant.
+/// Everything that is no schema is kept verbatim, such as `const`, `default`, the
+/// members of `enum` and the value of an unknown keyword: array order inside it is
+/// significant.
 #[must_use]
 pub fn canonicalize_schema(value: JsonValue) -> JsonValue {
     match value {
@@ -695,17 +697,15 @@ pub fn canonicalize_schema(value: JsonValue) -> JsonValue {
                 })
                 .collect(),
         ),
-        JsonValue::Array(items) => {
-            JsonValue::Array(items.into_iter().map(canonicalize_schema).collect())
-        }
-        primitive => primitive,
+        other => other,
     }
 }
 
 fn canonicalize_keyword(key: &str, value: JsonValue) -> JsonValue {
-    match (key, value) {
-        ("required" | "type", JsonValue::Array(items))
-            if items.iter().all(|x| x.as_str().is_some()) =>
+    use KeywordShape::{Dependencies, Schema, SchemaArray, SchemaMap, SchemaOrArray};
+    match (keyword_shape(key), value) {
+        (_, JsonValue::Array(items))
+            if matches!(key, "required" | "type") && items.iter().all(|x| x.as_str().is_some()) =>
         {
             let set: BTreeSet<String> = items
                 .into_iter()
@@ -716,24 +716,24 @@ fn canonicalize_keyword(key: &str, value: JsonValue) -> JsonValue {
                 .collect();
             JsonValue::Array(set.into_iter().map(JsonValue::String).collect())
         }
-        ("enum", JsonValue::Array(items)) => {
+        (_, JsonValue::Array(items)) if key == "enum" => {
             let keyed: BTreeMap<String, JsonValue> = items
                 .into_iter()
                 .map(|item| (item.to_canonical_json(), item))
                 .collect();
             JsonValue::Array(keyed.into_values().collect())
         }
-        ("const" | "default" | "examples", data) => data,
+        (Schema | SchemaOrArray, sub @ JsonValue::Object(_)) => canonicalize_schema(sub),
+        (SchemaArray | SchemaOrArray, JsonValue::Array(items)) => {
+            JsonValue::Array(items.into_iter().map(canonicalize_schema).collect())
+        }
         // These map names chosen by the author to schemas, so a property that
         // happens to be called `enum` or `const` is still a schema.
-        (
-            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas",
-            JsonValue::Object(map),
-        ) => JsonValue::Object(
+        (SchemaMap | Dependencies, JsonValue::Object(map)) => JsonValue::Object(
             map.into_iter()
                 .map(|(name, sub)| (name, canonicalize_schema(sub)))
                 .collect(),
         ),
-        (_, other) => canonicalize_schema(other),
+        (_, data) => data,
     }
 }

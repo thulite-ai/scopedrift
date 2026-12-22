@@ -93,6 +93,7 @@ reason = "Approved 4096-byte path limit in PR #42"
 - `scopedrift verify - --lock scopedrift.lock --sig scopedrift.lock.sig --allowed-signers allowed_signers --principal ci@example.com` verifies the signature via `ssh-keygen -Y verify` before checking catalog integrity.
 - Alternatively, pin the raw lockfile bytes out of band with `--expect-lock-sha256 <64-hex>`.
 - Digests cover numbers by value: `1`, `1.0` and `1e0` are the same. Integers are exact up to 2^127. A larger one, or a decimal, is refused with exit `2` when it has more digits than a 64-bit float can hold, as with `0.10000000000000001`. Two such numbers would look the same.
+- Digests ignore order where it has no meaning in JSON Schema: in `required`, in `enum` and in a list of types. Any other list keeps its order, and so does everything under a keyword that `scopedrift` does not know.
 
 ## Constructive widening witnesses (default & `--explain`)
 

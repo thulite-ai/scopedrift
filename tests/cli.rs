@@ -923,6 +923,24 @@ fn a_changed_contract_is_never_unchanged() {
             bound("0.10000000000000001"),
             [Some(0), Some(2), Some(2)],
         ),
+        (
+            "a list under an unknown keyword",
+            mcp(r#""x-ui":{"enum":["red","blue"],"required":["b","a"]}"#),
+            mcp(r#""x-ui":{"enum":["blue","red"],"required":["b","a"]}"#),
+            [Some(0), Some(1), Some(1)],
+        ),
+        (
+            "a list that is no keyword of a schema",
+            mcp(r#""allOf":{"enum":["red","blue"]}"#),
+            mcp(r#""allOf":{"enum":["blue","red"]}"#),
+            [Some(0), Some(1), Some(1)],
+        ),
+        (
+            "the order of a set in a schema",
+            mcp(r#""dependencies":{"enum":{"type":["string","null"],"enum":["b","a"]}}"#),
+            mcp(r#""dependencies":{"enum":{"type":["null","string"],"enum":["a","b"]}}"#),
+            [Some(0); 3],
+        ),
     ] {
         let (a, b) = (dir.write("a.json", &a), dir.write("b.json", &b));
         let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
