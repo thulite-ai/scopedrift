@@ -361,21 +361,16 @@ impl Drop for StdioTransport {
 /// The group is signalled before the server is reaped, so its process group id
 /// cannot have been reused.
 fn kill_process_group(child: &mut Child) {
+    // The shell's own `kill`, since small systems have no `kill` program.
+    // Dash accepts a group only in the `-s KILL --` form.
     #[cfg(unix)]
-    {
-        let group = format!("-{}", child.id());
-        let quiet = |cmd: &mut Command| {
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        };
-        // The shell's built-in covers systems without a `kill` program.
-        if !quiet(Command::new("kill").args(["-KILL", "--", &group])) {
-            quiet(Command::new("sh").args(["-c", "kill -KILL -- \"$1\"", "sh", &group]));
-        }
-    }
+    let _ = Command::new("/bin/sh")
+        .args(["-c", "kill -s KILL -- \"-$1\"", "sh"])
+        .arg(child.id().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     let _ = child.kill();
     let _ = child.wait();
 }
