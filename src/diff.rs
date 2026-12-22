@@ -1,6 +1,7 @@
 //! Deterministic, order-independent structural diff engine and severity lattice.
 
 mod a2a;
+mod text;
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -405,6 +406,7 @@ fn diff_tools(
             (None, Some(after_tool)) => {
                 let after_sha = after_tool.sha256_hex();
                 let posture = describe_new_tool_posture(after_tool);
+                let start_idx = findings.len();
                 findings.push(make_finding(
                     name,
                     FindingKind::CapabilityWidened,
@@ -416,6 +418,7 @@ fn diff_tools(
                     Some(after_sha.clone()),
                 ));
                 scan_new_tool_descriptions(after_tool, &after_sha, findings);
+                text::scan_all_text(None, after_tool, start_idx, findings);
             }
             (Some(before_tool), None) => {
                 let before_sha = before_tool.sha256_hex();
@@ -447,6 +450,7 @@ fn diff_tools(
                     defs_are_inert: false,
                 };
                 diff_tool(before_tool, after_tool, &mut ctx);
+                text::scan_all_text(Some(before_tool), after_tool, start_idx, findings);
                 for finding in findings.get_mut(start_idx..).unwrap_or(&mut []) {
                     if finding.kind == FindingKind::SchemaWidened && finding.witness.is_none() {
                         if finding.path.starts_with("inputSchema") {
@@ -1616,6 +1620,11 @@ fn diff_schema(before: &JsonValue, after: &JsonValue, path: &str, ctx: &mut Tool
         return;
     };
 
+    if let Some((old_rest, new_rest)) = set_unreadable_aside(old_obj, new_obj, path, ctx) {
+        diff_schema(&old_rest, &new_rest, path, ctx);
+        return;
+    }
+
     let start = ctx.findings.len();
     diff_schema_docs(old_obj, new_obj, path, ctx);
     diff_schema_type(old_obj.get("type"), new_obj.get("type"), path, ctx);
@@ -1650,6 +1659,92 @@ fn diff_schema(before: &JsonValue, after: &JsonValue, path: &str, ctx: &mut Tool
     diff_mcp_header(old_obj, new_obj, path, ctx);
     diff_schema_default(old_obj.get("default"), new_obj.get("default"), path, ctx);
     diff_schema_extra_keys(old_obj, new_obj, path, ctx);
+}
+
+/// Reports each keyword that changed while one side holds a value of the wrong
+/// type, and returns both nodes without those keywords and without `null` ones.
+///
+/// Validators disagree about a value of the wrong type, so nothing can be said
+/// about what the change does. `null` is how many writers spell a keyword they
+/// leave out. Returns `None` if nothing had to be set aside.
+fn set_unreadable_aside(
+    old_obj: &BTreeMap<String, JsonValue>,
+    new_obj: &BTreeMap<String, JsonValue>,
+    path: &str,
+    ctx: &mut ToolDiffCtx<'_>,
+) -> Option<(JsonValue, JsonValue)> {
+    let keys: BTreeSet<&String> = old_obj
+        .keys()
+        .chain(new_obj.keys())
+        .filter(|key| {
+            let (old_v, new_v) = (old_obj.get(*key), new_obj.get(*key));
+            old_v != new_v
+                && [old_v, new_v]
+                    .into_iter()
+                    .flatten()
+                    .any(|value| !is_readable(key, value))
+        })
+        .collect();
+    if keys.is_empty() {
+        return None;
+    }
+    let (mut old_rest, mut new_rest) = (old_obj.clone(), new_obj.clone());
+    for key in keys {
+        let null = Some(&JsonValue::Null);
+        if old_obj.get(key) == null {
+            old_rest.remove(key);
+        }
+        if new_obj.get(key) == null {
+            new_rest.remove(key);
+        }
+        let is_wrong = |value: &JsonValue| !is_readable(key, value);
+        if !old_rest.get(key).is_some_and(is_wrong) && !new_rest.get(key).is_some_and(is_wrong) {
+            continue;
+        }
+        let (old_v, new_v) = (old_rest.remove(key), new_rest.remove(key));
+        let (kind, note) = if matches!(key.as_str(), "description" | "title") {
+            (FindingKind::DescriptionDrift, "")
+        } else {
+            (FindingKind::SchemaWidened, " (fail-closed widening)")
+        };
+        ctx.push(
+            kind,
+            format!("{path}.{key}"),
+            format!("schema `{key}` holds a value of the wrong type{note}"),
+            old_v.as_ref().map(JsonValue::to_canonical_json),
+            new_v.as_ref().map(JsonValue::to_canonical_json),
+        );
+    }
+    Some((JsonValue::Object(old_rest), JsonValue::Object(new_rest)))
+}
+
+/// Returns `false` if no supported draft gives `key` a value like `value`.
+fn is_readable(key: &str, value: &JsonValue) -> bool {
+    let is_schema = |v: &JsonValue| matches!(v, JsonValue::Object(_) | JsonValue::Bool(_));
+    let is_type = |v: &JsonValue| {
+        matches!(
+            v.as_str(),
+            Some("string" | "number" | "integer" | "boolean" | "null" | "array" | "object")
+        )
+    };
+    let all = |test: fn(&JsonValue) -> bool| value.as_array().is_some_and(|a| a.iter().all(test));
+    match key {
+        "maxLength" | "minLength" | "maxItems" | "minItems" | "maxProperties" | "minProperties"
+        | "maximum" | "minimum" | "multipleOf" => value.as_number().is_some(),
+        "exclusiveMaximum" | "exclusiveMinimum" => {
+            value.as_number().is_some() || value.as_bool().is_some()
+        }
+        "uniqueItems" => value.as_bool().is_some(),
+        "pattern" | "format" | "title" | "description" => value.as_str().is_some(),
+        "enum" => value.as_array().is_some(),
+        "required" => all(|v| v.as_str().is_some()),
+        "type" => is_type(value) || (all(is_type) && value.as_array() != Some(&[])),
+        "properties" | "$defs" | "definitions" => value.as_object().is_some(),
+        "additionalProperties" => is_schema(value),
+        "items" => is_schema(value) || all(is_schema),
+        "allOf" | "anyOf" | "oneOf" => all(is_schema),
+        _ => true,
+    }
 }
 
 /// Reclassifies changes that look narrower on their own but can widen the

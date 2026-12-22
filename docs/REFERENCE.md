@@ -107,6 +107,12 @@ Human terminal output uses subtle ANSI colors only when stdout/stderr is a TTY a
 
 The validator works from an allow-list. These keywords are implemented: `type`, `enum`, `const`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` (integers), `minItems`, `maxItems`, `uniqueItems`, `items` (one schema), `minProperties`, `maxProperties`, `required`, `properties`, `additionalProperties`, `allOf`, `anyOf` and `oneOf`. Annotations (`title`, `description`, `default`, `examples`, `deprecated`, `readOnly`, `writeOnly`, `$comment`, `x-mcp-header`) are ignored. Any other keyword, a malformed value, or an unknown `$schema` leaves the schema undecided.
 
+Validators disagree about a keyword whose value has the wrong type, such as `"maxLength": "10"` or `"required": true`. Every change from, to or between such values is a `SCHEMA_WIDENED` finding, or `DESCRIPTION_DRIFT` for `title` and `description`. A `null` counts as a missing keyword.
+
+## Suspicious text
+
+Every text and name that is new in a tool definition is checked for instructions and hidden characters, wherever it stands: in a `pattern`, under an unknown keyword or in a value of the wrong type as well as in a description. Text that stood anywhere in the previous definition was reviewed there and is left out. So is a single word such as `base64` outside the usual places for text, unless it hides a character.
+
 ## Local `$ref` resolution
 
 References of the form `#/...` that address a subschema (`#/$defs/Name`, `#/definitions/Name`, `#/properties/name`) are inlined before comparison, so a change to a shared definition is reported where it takes effect, with a witness. The definition itself gets a `CHANGED_NEUTRAL` note, plus `SUSPICIOUS_DESCRIPTION` or `DESCRIPTION_DRIFT` when its text changed.

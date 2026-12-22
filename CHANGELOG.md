@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Hostile text is found wherever it stands in a tool. The check used to read descriptions, defaults and similar places. Instructions in a `pattern`, in a new `required` name or in a value of the wrong type, such as `"title": ["..."]`, passed with exit 0, and many of them were printed as `UNCHANGED`.
+- A keyword with a value of the wrong type, such as `"maxLength": "10"`, fails closed like an unknown keyword. Adding, changing or removing one used to be left out of the report.
+- `diff` explains why two digests differ when it finds no drift.
 - A schema with `unevaluatedProperties` or `unevaluatedItems` now fails when a new `allOf` branch, a new `anyOf` or `oneOf`, or a new `additionalProperties` or `items` schema lets through keys or items it used to reject. These changes were reported as narrowed, and adding `additionalProperties: true` was reported as unchanged.
 - `probe` now fails with exit 2 when a `tools/list` page carries a `resultType` other than `"complete"`, as `diff`, `lock` and `verify` already do for a saved snapshot. It used to merge the page into a complete catalog.
 - `verify` now reports a tool whose pinned digest changed when no other rule fires, for example after its `anyOf` branches were reordered or `additionalProperties: true` was spelled out. It used to print `UNCHANGED` and exit 0 beside two different digests. The new finding is `CHANGED_NEUTRAL`, so `--fail-on any`, the default for `verify`, exits 1. `diff` is unchanged.

@@ -148,14 +148,13 @@ pub fn render_diff_human_styled(
     let mut out = String::new();
     let pal = Palette::new(color);
     let violated = report.has_violation(fail_on);
-    let (status_raw, status_styled) = if report.is_unchanged() && command != "check-attenuation" {
-        ("UNCHANGED", pal.green_bold("UNCHANGED"))
+    let status_styled = if report.is_unchanged() && command != "check-attenuation" {
+        pal.green_bold("UNCHANGED")
     } else if violated {
-        ("FAIL", pal.red_bold("FAIL"))
+        pal.red_bold("FAIL")
     } else {
-        ("PASS", pal.green_bold("PASS"))
+        pal.green_bold("PASS")
     };
-    let _ = status_raw;
 
     let (left, right) = if command == "check-attenuation" {
         let _ = writeln!(out, "scopedrift check-attenuation: {status_styled}");
@@ -214,7 +213,13 @@ fn write_diff_body(
     );
 
     if report.findings.is_empty() {
-        out.push_str("\nNo drift detected.\n");
+        out.push_str("\nNo drift detected.");
+        if report.before_catalog_sha256 != report.after_catalog_sha256 {
+            out.push_str(
+                " The digests differ, but only in ways that change no rule, such as the order of `anyOf` branches.",
+            );
+        }
+        out.push('\n');
         return;
     }
 
