@@ -36,7 +36,7 @@
   --state: var(--hornblende);
 }
 
-* { box-sizing: border-box; }
+* { box-sizing: border-box; font-variant-ligatures: no-contextual !important; }
 
 ::selection { background: var(--selection); color: var(--calcite); }
 
@@ -462,4 +462,9 @@ pre {
   .editors { grid-template-columns: minmax(0, 1fr); }
   textarea { height: 16rem; font-size: 14px; }
   .policy { margin-left: 0; }
+}
+
+/* The heading below repeats the name, so a narrow header keeps its links instead. */
+@media (max-width: 420px) {
+  .bar .sep, .bar .product { display: none; }
 }
