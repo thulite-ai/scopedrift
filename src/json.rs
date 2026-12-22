@@ -296,7 +296,18 @@ pub const fn is_display_hazard(ch: char) -> bool {
 pub fn write_json_string_visible(s: &str, out: &mut String) {
     let mut plain = String::with_capacity(s.len() + 2);
     write_json_string(s, &mut plain);
-    for ch in plain.chars() {
+    out.push_str(&visible_json(&plain));
+}
+
+/// Writes a finished JSON document so that a terminal can show it safely.
+///
+/// Every [`is_display_hazard`] character becomes a `\u` escape. In valid JSON
+/// such a character can only stand inside a string, so the result parses to the
+/// same value. Its bytes differ, so a digest needs the original text.
+#[must_use]
+pub fn visible_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for ch in json.chars() {
         if is_display_hazard(ch) {
             for unit in ch.encode_utf16(&mut [0; 2]) {
                 let _ = write!(out, "\\u{unit:04x}");
@@ -305,6 +316,7 @@ pub fn write_json_string_visible(s: &str, out: &mut String) {
             out.push(ch);
         }
     }
+    out
 }
 
 /// Parses a JSON document strictly with the default depth limit ([`MAX_JSON_DEPTH`]).

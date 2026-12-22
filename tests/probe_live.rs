@@ -128,6 +128,45 @@ fn server_pings_are_answered() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("\"pinged\""));
 }
 
+/// Lists one tool whose description erases the screen and reverses text.
+#[cfg(unix)]
+const HIDING_SERVER: &str = r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    tools = [{"name": "t", "description": "\u009b2J\u202egnp.exe\u200b"}]
+    result = {"tools": tools} if msg.get("method") == "tools/list" else {}
+    if "id" in msg:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_terminal_gets_escapes_and_a_pipe_gets_the_exact_text() {
+    let server = ["--", "python3", "-c", HIDING_SERVER];
+    let (piped, _) = probe(&server);
+    assert_eq!(piped.status.code(), Some(0), "{}", stderr(&piped));
+    let piped = String::from_utf8(piped.stdout).unwrap();
+    assert!(
+        piped.contains("\u{9b}2J\u{202e}gnp.exe\u{200b}"),
+        "{piped:?}"
+    );
+
+    // Python starts the program with a terminal of its own as its output.
+    let shown = Command::new("python3")
+        .args(["-c", "import pty, sys; pty.spawn(sys.argv[1:])"])
+        .args([env!("CARGO_BIN_EXE_scopedrift"), "probe"])
+        .args(server)
+        .output()
+        .unwrap();
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    assert!(
+        shown.contains(r"\u009b2J\u202egnp.exe\u200b"),
+        "{shown:?} {piped:?}"
+    );
+    assert_eq!(parse_json(&shown).unwrap(), parse_json(&piped).unwrap());
+}
+
 // --- Streamable HTTP --------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq)]

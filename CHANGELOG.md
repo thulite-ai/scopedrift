@@ -11,6 +11,7 @@
 - TOML files may start with a byte order mark. A carriage return without a line feed is refused.
 - A command line that is refused, for example for a misspelled option, turns older reports at its `--evidence` and `--sarif` paths into error reports. They used to stay there and say that the check passed.
 - A reader that leaves early, such as `head`, no longer turns the answer into an error with exit 2. The exit code stays the verdict, and so does the evidence file. `replay` stopped with a panic message in that case, and on a full disk.
+- `probe` writes invisible and control characters as escapes when it prints a snapshot to a terminal. A server could clear the screen or turn text around with them. A pipe and a file still get the exact bytes.
 - Text output and evidence claims count in plain words, such as `1 capture` and `3 findings`. The JSON fields are unchanged.
 
 ## 0.2.1 · 2026-12-19

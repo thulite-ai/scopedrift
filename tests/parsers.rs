@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use scopedrift::json::{
-    JsonNumber, JsonValue, MAX_JSON_DEPTH, parse_json, parse_json_with_max_depth,
+    JsonNumber, JsonValue, MAX_JSON_DEPTH, is_display_hazard, parse_json,
+    parse_json_with_max_depth, visible_json,
 };
 use scopedrift::model::{ApprovalLevel, EffectLevel, InputFormat};
 use scopedrift::parse::{FormatSelection, parse_catalog};
@@ -141,6 +142,22 @@ fn json_handles_surrogate_pairs_and_rejects_malformed_inputs() {
     ] {
         assert!(parse_json(bad).is_err(), "expected error for: {bad:?}");
     }
+}
+
+#[test]
+fn visible_json_hides_nothing_and_means_the_same() {
+    // `del`, a C1 control, a reversed direction, a zero-width space, an invisible tag
+    // letter beyond the first plane, and ordinary text of several scripts.
+    let plain = "{\"k\u{202e}\":[\"a\u{7f}b\u{9b}2J\u{200b}\u{e0041}\",\"caf\u{e9} \u{65e5}\\n\"]}";
+    let shown = visible_json(plain);
+    assert_eq!(
+        shown,
+        "{\"k\\u202e\":[\"a\\u007fb\\u009b2J\\u200b\\udb40\\udc41\",\"caf\u{e9} \u{65e5}\\n\"]}"
+    );
+    assert!(!shown.chars().any(is_display_hazard));
+    let value = parse_json(plain).expect("the document is valid");
+    assert_eq!(parse_json(&shown).expect("the shown form is valid"), value);
+    assert_eq!(visible_json("{\"tools\":[]}\n"), "{\"tools\":[]}\n");
 }
 
 #[test]

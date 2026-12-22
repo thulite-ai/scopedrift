@@ -20,7 +20,7 @@ use scopedrift::diff::{FailOn, diff_catalogs};
 use scopedrift::error::{Error, Result};
 use scopedrift::evidence::{Evidence, Subject};
 use scopedrift::git::{parse_rev_range, read_git_blob};
-use scopedrift::json::JsonValue;
+use scopedrift::json::{JsonValue, visible_json};
 use scopedrift::lockfile::Lockfile;
 use scopedrift::model::InputFormat;
 use scopedrift::parse::{FormatSelection, parse_catalog};
@@ -759,10 +759,17 @@ fn run_probe(args: &[String]) -> Result<u8> {
         write_evidence(&sinks, &evidence)?;
 
         // Single-shot capture prints the merged `{"tools":[...]}` JSON directly so it
-        // pipes straight into `scopedrift lock -` or another tool.
-        let stdout_color = should_use_color(io::stdout().is_terminal());
+        // pipes straight into `scopedrift lock -` or another tool. A pipe gets the
+        // exact bytes the digests are made from; a terminal gets escapes in place of
+        // characters that hide or reorder text.
+        let on_terminal = io::stdout().is_terminal();
+        let stdout_color = should_use_color(on_terminal);
         let rendered = if output_path.is_none() && !multi_view && !sinks.json_output {
-            merged
+            if on_terminal {
+                visible_json(&merged)
+            } else {
+                merged
+            }
         } else if sinks.json_output {
             render_probe_json(&report)
         } else {
