@@ -18,8 +18,8 @@
   color-scheme: dark;
   --ink-0: #000000;
   --ink-1: #070709;
-  --surface: rgb(12 12 15 / 0.84);
-  --surface-hover: rgb(22 22 27 / 0.92);
+  --surface: #0a0a0d;
+  --surface-hover: #15151a;
   --line: rgb(255 255 255 / 0.09);
   --line-strong: rgb(255 255 255 / 0.18);
   --calcite: #f3f3f3;
@@ -36,7 +36,7 @@
   --state: var(--hornblende);
 }
 
-* { box-sizing: border-box; }
+* { box-sizing: border-box; font-variant-ligatures: no-contextual !important; }
 
 ::selection { background: var(--selection); color: var(--calcite); }
 
@@ -59,17 +59,6 @@ html, body {
   pointer-events: none;
 }
 
-.grain {
-  position: fixed;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  z-index: 1;
-  pointer-events: none;
-  opacity: 0.032;
-  mix-blend-mode: overlay;
-}
-
 .bar, .top, main, footer {
   position: relative;
   z-index: 2;
@@ -77,9 +66,7 @@ html, body {
 
 .bar {
   border-bottom: 1px solid var(--line);
-  background: rgb(0 0 0 / 0.72);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  background: var(--ink-0);
 }
 
 .bar-inner, .top, main, footer {
@@ -445,11 +432,6 @@ pre {
 
 .actions { display: flex; gap: 8px; margin-bottom: 12px; }
 
-@media (prefers-reduced-transparency: reduce) {
-  .grain { display: none; }
-  .bar { backdrop-filter: none; -webkit-backdrop-filter: none; background: var(--ink-0); }
-}
-
 @media (prefers-contrast: more) {
   :root {
     --line: rgb(255 255 255 / 0.24);
@@ -465,4 +447,9 @@ pre {
   .editors { grid-template-columns: minmax(0, 1fr); }
   textarea { height: 16rem; font-size: 14px; }
   .policy { margin-left: 0; }
+}
+
+/* The heading below repeats the name, so a narrow header keeps its links instead. */
+@media (max-width: 420px) {
+  .bar .sep, .bar .product { display: none; }
 }
