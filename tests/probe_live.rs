@@ -482,3 +482,31 @@ fn twoface_example_collapses_divergences_labels_clients_and_omits_fail_on() {
         "expected credential exfiltration finding:\n{stdout}"
     );
 }
+
+/// Answers every `tools/list` page with a `resultType` that says it is not complete.
+const PARTIAL_PAGE_SERVER: &str = r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+    elif msg.get("method") == "tools/list":
+        result = {"tools": [{"name": "half"}], "resultType": "partial"}
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+
+#[test]
+fn a_page_that_is_not_complete_fails_the_capture() {
+    // A saved snapshot with this page is refused, so a live capture of it must
+    // not become a complete catalog.
+    let (out, _) = probe(&[
+        "--timeout-ms",
+        "5000",
+        "--",
+        "python3",
+        "-c",
+        PARTIAL_PAGE_SERVER,
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("resultType"), "{}", stderr(&out));
+}

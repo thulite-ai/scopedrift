@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A schema with `unevaluatedProperties` or `unevaluatedItems` now fails when a new `allOf` branch, a new `anyOf` or `oneOf`, or a new `additionalProperties` or `items` schema lets through keys or items it used to reject. These changes were reported as narrowed, and adding `additionalProperties: true` was reported as unchanged.
+- `probe` now fails with exit 2 when a `tools/list` page carries a `resultType` other than `"complete"`, as `diff`, `lock` and `verify` already do for a saved snapshot. It used to merge the page into a complete catalog.
 
 ## 0.2.1 · 2026-12-19
 

@@ -703,6 +703,15 @@ fn list_all_tools(
                     "MCP `tools/list` response missing `result.tools` array",
                 ))
             })?;
+        // A saved snapshot with this marker is refused; a live page is too.
+        if let Some(kind) = result_obj.get("resultType")
+            && kind.as_str() != Some("complete")
+        {
+            return Err(Error::Schema(format!(
+                "incomplete MCP `tools/list` page: `resultType` is `{}` (expected `\"complete\"`)",
+                kind.to_canonical_json()
+            )));
+        }
         all_tools.extend(page_tools.iter().cloned());
 
         match result_obj.get("nextCursor") {
