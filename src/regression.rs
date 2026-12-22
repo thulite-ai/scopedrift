@@ -1,4 +1,5 @@
 //! Data-only schema tests. Replay checks the saved values and never calls a tool.
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::Path;
@@ -117,7 +118,9 @@ pub(super) fn export(
 
 pub(super) fn replay(args: &[String]) -> Result<u8> {
     if matches!(args, [flag] if flag=="--help" || flag=="-h") {
-        println!("{USAGE}\nChecks the selected schema expectations without invoking any tool.");
+        super::print_out(&format!(
+            "{USAGE}\nChecks the selected schema expectations without invoking any tool.\n"
+        ))?;
         return Ok(0);
     }
     let [tests, side, input, rest @ ..] = args else {
@@ -145,6 +148,7 @@ pub(super) fn replay(args: &[String]) -> Result<u8> {
         .ok_or_else(|| invalid("expected at least one verified case"))?;
     let catalog = parse_catalog(&read(input)?, format)?;
     let mut failed = 0;
+    let mut report = String::new();
     for (i, row) in cases.iter().enumerate() {
         if row.get("before") != Some(&Json::Bool(false))
             || row.get("after") != Some(&Json::Bool(true))
@@ -156,13 +160,15 @@ pub(super) fn replay(args: &[String]) -> Result<u8> {
         failed += usize::from(!ok);
         let label =
             super::sanitize_terminal(&format!("{} {}", field(row, "tool")?, field(row, "path")?));
-        println!(
+        let _ = writeln!(
+            report,
             "{}  {}  {label}  {}",
             i + 1,
             if ok { "PASS" } else { "FAIL" },
             if accepted { "accepted" } else { "rejected" }
         );
     }
-    println!("{} cases, {failed} failed ({side})", cases.len());
+    let _ = writeln!(report, "{} cases, {failed} failed ({side})", cases.len());
+    super::print_out(&report)?;
     Ok(u8::from(failed != 0))
 }

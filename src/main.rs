@@ -1,6 +1,11 @@
 //! Command-line interface for `scopedrift`.
 
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "these macros panic when a write fails"
+)]
 
 mod regression;
 
@@ -60,7 +65,7 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<u8> {
     let Some(first) = args.first() else {
-        print_usage(&mut io::stderr())?;
+        let _ = io::stderr().write_all(USAGE.as_bytes());
         return Err(Error::Usage(String::from(
             "missing subcommand (expected `diff`, `replay`, `check-attenuation`, `lock`, `verify`, `git`, `probe`, or `audit-fleet`)",
         )));
@@ -68,11 +73,11 @@ fn run(args: &[String]) -> Result<u8> {
 
     match first.as_str() {
         "-h" | "--help" => {
-            print_usage(&mut io::stdout())?;
+            print_out(USAGE)?;
             Ok(EXIT_CLEAN)
         }
         "-V" | "--version" => {
-            writeln!(io::stdout(), "scopedrift {VERSION}")?;
+            print_out(&format!("scopedrift {VERSION}\n"))?;
             Ok(EXIT_CLEAN)
         }
         "diff" | "check-attenuation" => run_comparison(first, args.get(1..).unwrap_or(&[])),
@@ -131,6 +136,11 @@ fn with_error_sinks(
 
 fn run_comparison(command: &str, args: &[String]) -> Result<u8> {
     let attenuation = command == "check-attenuation";
+    let (usage, left, right) = if attenuation {
+        (ATTENUATION_USAGE, "parent", "child")
+    } else {
+        (DIFF_USAGE, "before", "after")
+    };
     let mut format = FormatSelection::Auto;
     let mut fail_on = FailOn::Widening;
     let mut export_tests = None;
@@ -141,7 +151,7 @@ fn run_comparison(command: &str, args: &[String]) -> Result<u8> {
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         if arg == "-h" || arg == "--help" {
-            print_comparison_usage(&mut io::stdout(), attenuation)?;
+            print_out(usage)?;
             return Ok(EXIT_CLEAN);
         } else if arg == "--json" {
             sinks.json_output = true;
@@ -188,11 +198,6 @@ fn run_comparison(command: &str, args: &[String]) -> Result<u8> {
         // Check before even the error reporters can write to the export path.
         regression::check_destination(path, &sinks)?;
     }
-    let (left, right) = if attenuation {
-        ("parent", "child")
-    } else {
-        ("before", "after")
-    };
     with_error_sinks(command, &sinks, |subjects| {
         let [before_arg, after_arg] = positionals.as_slice() else {
             return Err(Error::Usage(format!(
@@ -249,7 +254,7 @@ fn run_lock(args: &[String]) -> Result<u8> {
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         if arg == "-h" || arg == "--help" {
-            print_lock_usage(&mut io::stdout())?;
+            print_out(LOCK_USAGE)?;
             return Ok(EXIT_CLEAN);
         } else if arg == "--json" {
             json_output = true;
@@ -313,7 +318,7 @@ fn run_lock(args: &[String]) -> Result<u8> {
             None
         };
         if json_output {
-            io::stdout().write_all(render_lock_json(&lockfile).as_bytes())?;
+            print_out(&render_lock_json(&lockfile))?;
         } else {
             let lock_sha = sha256_bytes_hex(lock_toml.as_bytes());
             let count = lockfile.tools.len();
@@ -327,21 +332,19 @@ fn run_lock(args: &[String]) -> Result<u8> {
             let clean_path = sanitize_terminal(&out_path.display().to_string());
             if let Some(sig_path) = sig_written {
                 let clean_sig = sanitize_terminal(&sig_path.display().to_string());
-                writeln!(
-                    io::stdout(),
-                    "wrote {clean_path} ({count} {unit}, sha256={lock_sha}, sig={clean_sig})"
-                )?;
+                print_out(&format!(
+                    "wrote {clean_path} ({count} {unit}, sha256={lock_sha}, sig={clean_sig})\n"
+                ))?;
             } else {
-                writeln!(
-                    io::stdout(),
-                    "wrote {clean_path} ({count} {unit}, sha256={lock_sha})"
-                )?;
+                print_out(&format!(
+                    "wrote {clean_path} ({count} {unit}, sha256={lock_sha})\n"
+                ))?;
             }
         }
     } else if json_output {
-        io::stdout().write_all(render_lock_json(&lockfile).as_bytes())?;
+        print_out(&render_lock_json(&lockfile))?;
     } else {
-        io::stdout().write_all(lock_toml.as_bytes())?;
+        print_out(&lock_toml)?;
     }
 
     Ok(EXIT_CLEAN)
@@ -367,7 +370,7 @@ fn run_verify(args: &[String]) -> Result<u8> {
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         if arg == "-h" || arg == "--help" {
-            print_verify_usage(&mut io::stdout())?;
+            print_out(VERIFY_USAGE)?;
             return Ok(EXIT_CLEAN);
         } else if arg == "--json" {
             sinks.json_output = true;
@@ -507,7 +510,7 @@ fn run_git(args: &[String]) -> Result<u8> {
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         if arg == "-h" || arg == "--help" {
-            print_git_usage(&mut io::stdout())?;
+            print_out(GIT_USAGE)?;
             return Ok(EXIT_CLEAN);
         } else if arg == "--json" {
             sinks.json_output = true;
@@ -625,7 +628,7 @@ fn run_probe(args: &[String]) -> Result<u8> {
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         if arg == "-h" || arg == "--help" {
-            print_probe_usage(&mut io::stdout())?;
+            print_out(PROBE_USAGE)?;
             return Ok(EXIT_CLEAN);
         } else if arg == "--json" {
             sinks.json_output = true;
@@ -729,7 +732,7 @@ fn run_probe(args: &[String]) -> Result<u8> {
         } else {
             render_probe_human_styled(&report, sinks.explain, stdout_color)
         };
-        io::stdout().write_all(rendered.as_bytes())?;
+        print_out(&rendered)?;
         Ok(evidence.exit_code())
     })
 }
@@ -742,7 +745,7 @@ fn run_audit_fleet(args: &[String]) -> Result<u8> {
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         if arg == "-h" || arg == "--help" {
-            print_fleet_usage(&mut io::stdout())?;
+            print_out(FLEET_USAGE)?;
             return Ok(EXIT_CLEAN);
         } else if arg == "--json" {
             sinks.json_output = true;
@@ -791,7 +794,7 @@ fn run_audit_fleet(args: &[String]) -> Result<u8> {
         } else {
             render_fleet_human_styled(&report, stdout_color)
         };
-        io::stdout().write_all(rendered.as_bytes())?;
+        print_out(&rendered)?;
         Ok(evidence.exit_code())
     })
 }
@@ -857,7 +860,7 @@ fn emit_diff_report(
     } else {
         render_diff_human_styled(command, report, fail_on, sinks.explain, stdout_color)
     };
-    io::stdout().write_all(rendered.as_bytes())?;
+    print_out(&rendered)?;
     Ok(evidence.exit_code())
 }
 
@@ -866,6 +869,17 @@ fn write_evidence(sinks: &OutputSinks, evidence: &Evidence) -> Result<()> {
         write_file_bytes(path, evidence.to_json().as_bytes())?;
     }
     Ok(())
+}
+
+/// Writes an answer to stdout. A reader that left early, such as `head`, is not an error.
+fn print_out(text: &str) -> Result<()> {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(err) if err.kind() != io::ErrorKind::BrokenPipe => {
+            Err(Error::io_write(Path::new("<stdout>"), err))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn write_file_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -945,80 +959,45 @@ fn parse_fail_on_arg(val: &str) -> Result<FailOn> {
     })
 }
 
-fn print_usage(w: &mut dyn io::Write) -> io::Result<()> {
-    writeln!(
-        w,
-        "scopedrift {VERSION} - Deterministic diff engine & lockfile verifier for AI agent tool catalogs\n\n\
-         USAGE:\n\
-         \x20 scopedrift diff <before> <after> [--export-tests <new-file>] [--format <fmt>] [--fail-on <policy>] [--waivers <file>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
-         \x20 scopedrift replay <tests.json> --before|--after <catalog> [--format <fmt>]\n\
-         \x20 scopedrift check-attenuation <parent> <child> [--format <fmt>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
-         \x20 scopedrift lock <input> [-o|--output <file>] [--format <fmt>] [--sign-key <key>] [--namespace <ns>] [--json]\n\
-         \x20 scopedrift verify <input> --lock <file> [--expect-lock-sha256 <hex>] [--sig <file> --allowed-signers <file> --principal <id>] [--waivers <file>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
-         \x20 scopedrift git <base>..<head> --path <file> [--repo <dir>] [--waivers-from-base <file>|--waivers <file>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
-         \x20 scopedrift probe [--as <client[:ver]>]... [--repeat <N>] [--timeout-ms <N>] [-o <file>] [--evidence <file>] [--explain] [--json] (-- <server-cmd> [args...] | --url http://<host>[:port]/<path>)\n\
-         \x20 scopedrift audit-fleet [--format <fmt>] [--evidence <file>] [--json] <[label=]file1> <[label=]file2> [...]\n\n\
-         EXIT CODES:\n\
-         \x20 0  Clean / within policy (or all violating findings covered by valid waivers)\n\
-         \x20 1  Policy violation (unwaived drift, equivocation, or cross-server finding detected)\n\
-         \x20 2  Usage error, parse error, incomplete paginated catalog, signature/pin failure, or I/O error"
-    )
-}
+const USAGE: &str = concat!(
+    "scopedrift ",
+    env!("CARGO_PKG_VERSION"),
+    " - Deterministic diff engine & lockfile verifier for AI agent tool catalogs\n\n\
+     USAGE:\n\
+     \x20 scopedrift diff <before> <after> [--export-tests <new-file>] [--format <fmt>] [--fail-on <policy>] [--waivers <file>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
+     \x20 scopedrift replay <tests.json> --before|--after <catalog> [--format <fmt>]\n\
+     \x20 scopedrift check-attenuation <parent> <child> [--format <fmt>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
+     \x20 scopedrift lock <input> [-o|--output <file>] [--format <fmt>] [--sign-key <key>] [--namespace <ns>] [--json]\n\
+     \x20 scopedrift verify <input> --lock <file> [--expect-lock-sha256 <hex>] [--sig <file> --allowed-signers <file> --principal <id>] [--waivers <file>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
+     \x20 scopedrift git <base>..<head> --path <file> [--repo <dir>] [--waivers-from-base <file>|--waivers <file>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\
+     \x20 scopedrift probe [--as <client[:ver]>]... [--repeat <N>] [--timeout-ms <N>] [-o <file>] [--evidence <file>] [--explain] [--json] (-- <server-cmd> [args...] | --url http://<host>[:port]/<path>)\n\
+     \x20 scopedrift audit-fleet [--format <fmt>] [--evidence <file>] [--json] <[label=]file1> <[label=]file2> [...]\n\n\
+     EXIT CODES:\n\
+     \x20 0  Clean / within policy (or all violating findings covered by valid waivers)\n\
+     \x20 1  Policy violation (unwaived drift, equivocation, or cross-server finding detected)\n\
+     \x20 2  Usage error, parse error, incomplete paginated catalog, signature/pin failure, or I/O error\n"
+);
 
-fn print_comparison_usage(w: &mut dyn io::Write, attenuation: bool) -> io::Result<()> {
-    if attenuation {
-        return writeln!(
-            w,
-            "USAGE:\n  scopedrift check-attenuation <parent> <child> [--format auto|mcp|openai|anthropic|manifest|a2a] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\nFails on added authority, schema widening or suspicious text. Pass `-` for either catalog to read from stdin."
-        );
-    }
-    writeln!(
-        w,
-        "USAGE:\n\
-         \x20 scopedrift diff <before> <after> [--export-tests <new-file>] [--format auto|mcp|openai|anthropic|manifest|a2a] [--fail-on widening|description|any] [--waivers <file.toml>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\n\
-         Pass `-` for either <before> or <after> to read from stdin."
-    )
-}
+const ATTENUATION_USAGE: &str = "USAGE:\n  scopedrift check-attenuation <parent> <child> [--format auto|mcp|openai|anthropic|manifest|a2a] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\nFails on added authority, schema widening or suspicious text. Pass `-` for either catalog to read from stdin.\n";
 
-fn print_lock_usage(w: &mut dyn io::Write) -> io::Result<()> {
-    writeln!(
-        w,
-        "USAGE:\n\
-         \x20 scopedrift lock <input> [-o|--output <file>] [--format auto|mcp|openai|anthropic|manifest|a2a] [--sign-key <keyfile>] [--namespace <ns>] [--json]\n\n\
-         Generates a canonical SCOPEDRIFT-LOCK-1 lockfile and optionally signs it via `ssh-keygen -Y sign`."
-    )
-}
+const DIFF_USAGE: &str = "USAGE:\n\
+     \x20 scopedrift diff <before> <after> [--export-tests <new-file>] [--format auto|mcp|openai|anthropic|manifest|a2a] [--fail-on widening|description|any] [--waivers <file.toml>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n\n\
+     Pass `-` for either <before> or <after> to read from stdin.\n";
 
-fn print_verify_usage(w: &mut dyn io::Write) -> io::Result<()> {
-    writeln!(
-        w,
-        "USAGE:\n\
-         \x20 scopedrift verify <input> --lock <file> [--expect-lock-sha256 <hex>] [--sig <file> --allowed-signers <file> --principal <id> [--namespace <ns>]] [--format <fmt>] [--fail-on widening|description|any] [--waivers <file.toml>] [--explain] [--json] [--sarif <file>] [--evidence <file>]"
-    )
-}
+const LOCK_USAGE: &str = "USAGE:\n\
+     \x20 scopedrift lock <input> [-o|--output <file>] [--format auto|mcp|openai|anthropic|manifest|a2a] [--sign-key <keyfile>] [--namespace <ns>] [--json]\n\n\
+     Generates a canonical SCOPEDRIFT-LOCK-1 lockfile and optionally signs it via `ssh-keygen -Y sign`.\n";
 
-fn print_git_usage(w: &mut dyn io::Write) -> io::Result<()> {
-    writeln!(
-        w,
-        "USAGE:\n\
-         \x20 scopedrift git <base>..<head> --path <repo-relative-file> [--repo <dir>] [--format <fmt>] [--fail-on widening|description|any] [--waivers-from-base <repo-relative-file>|--waivers <file.toml>] [--explain] [--json] [--sarif <file>] [--evidence <file>]"
-    )
-}
+const VERIFY_USAGE: &str = "USAGE:\n\
+     \x20 scopedrift verify <input> --lock <file> [--expect-lock-sha256 <hex>] [--sig <file> --allowed-signers <file> --principal <id> [--namespace <ns>]] [--format <fmt>] [--fail-on widening|description|any] [--waivers <file.toml>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n";
 
-fn print_probe_usage(w: &mut dyn io::Write) -> io::Result<()> {
-    writeln!(
-        w,
-        "USAGE:\n\
-         \x20 scopedrift probe [--as <client[:ver]>]... [--repeat <N>] [--timeout-ms <N>] [-o <file.json>] [--evidence <file>] [--explain] [--json] (-- <server-cmd> [args...] | --url http://<host>[:port]/<path>)\n\n\
-         Captures a complete paginated MCP tools/list catalog over stdio or plaintext Streamable HTTP, or detects client/temporal equivocation across multiple `--as` identities or `--repeat` passes."
-    )
-}
+const GIT_USAGE: &str = "USAGE:\n\
+     \x20 scopedrift git <base>..<head> --path <repo-relative-file> [--repo <dir>] [--format <fmt>] [--fail-on widening|description|any] [--waivers-from-base <repo-relative-file>|--waivers <file.toml>] [--explain] [--json] [--sarif <file>] [--evidence <file>]\n";
 
-fn print_fleet_usage(w: &mut dyn io::Write) -> io::Result<()> {
-    writeln!(
-        w,
-        "USAGE:\n\
-         \x20 scopedrift audit-fleet [--format auto|mcp|openai|anthropic|manifest|a2a] [--evidence <file>] [--json] <[label=]file1> <[label=]file2> [...]\n\n\
-         Audits multiple server catalogs for cross-server tool shadowing, confusable names, and private-read + external-egress pairs."
-    )
-}
+const PROBE_USAGE: &str = "USAGE:\n\
+     \x20 scopedrift probe [--as <client[:ver]>]... [--repeat <N>] [--timeout-ms <N>] [-o <file.json>] [--evidence <file>] [--explain] [--json] (-- <server-cmd> [args...] | --url http://<host>[:port]/<path>)\n\n\
+     Captures a complete paginated MCP tools/list catalog over stdio or plaintext Streamable HTTP, or detects client/temporal equivocation across multiple `--as` identities or `--repeat` passes.\n";
+
+const FLEET_USAGE: &str = "USAGE:\n\
+     \x20 scopedrift audit-fleet [--format auto|mcp|openai|anthropic|manifest|a2a] [--evidence <file>] [--json] <[label=]file1> <[label=]file2> [...]\n\n\
+     Audits multiple server catalogs for cross-server tool shadowing, confusable names, and private-read + external-egress pairs.\n";

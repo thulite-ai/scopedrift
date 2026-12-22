@@ -880,3 +880,69 @@ fn export_and_reports_cannot_share_a_destination_through_a_parent_alias() {
         assert!(!export.exists());
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_write_is_an_error_and_an_early_reader_is_not() {
+    let dir = TempDir::new("full");
+    let schema = |max: u32| {
+        format!(
+            r#"{{"tools":[{{"name":"read","description":"Reads.","inputSchema":{{"type":"object","properties":{{"n":{{"type":"integer","maximum":{max}}}}}}}}}]}}"#
+        )
+    };
+    let before = dir.write("before.json", &schema(5));
+    let after = dir.write("after.json", &schema(9));
+    let (before, after) = (before.to_str().unwrap(), after.to_str().unwrap());
+    let tests = dir.path.join("tests.json");
+    let tests = tests.to_str().unwrap();
+    let export = run_cli(&["diff", before, after, "--export-tests", tests]);
+    assert_eq!(export.status.code(), Some(1), "{export:?}");
+
+    for (args, code, receipt) in [
+        (&["--help"][..], 0, false),
+        (&["--version"], 0, false),
+        (&["diff", "--help"], 0, false),
+        (&["replay", "--help"], 0, false),
+        (&["diff", before, after], 1, true),
+        (&["diff", before, after, "--json"], 1, true),
+        (&["diff", before, before], 0, true),
+        (&["check-attenuation", before, after], 1, true),
+        (&["lock", before], 0, false),
+        (&["replay", tests, "--after", after], 0, false),
+        (&["replay", tests, "--after", before], 1, false),
+        (&["audit-fleet", before, after], 1, true),
+    ] {
+        let evidence = dir.path.join("receipt.json");
+        let command = || {
+            let mut command = Command::new(BIN);
+            command.args(args);
+            if receipt {
+                command.arg("--evidence").arg(&evidence);
+            }
+            command
+        };
+        let outcome = || {
+            let doc = parse_json(&fs::read_to_string(&evidence).unwrap()).unwrap();
+            doc.get("outcome").unwrap().as_str().unwrap().to_owned()
+        };
+        let full = || fs::File::create("/dev/full").unwrap();
+        let out = command().stdout(full()).output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains("I/O error writing <stdout>: "), "{err}");
+        if receipt {
+            assert_eq!(outcome(), "unknown", "{args:?}");
+        }
+        let status = command().stdout(full()).stderr(full()).status().unwrap();
+        assert_eq!(status.code(), Some(2), "{args:?}");
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = command().stdout(writer).output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+        if receipt {
+            assert_eq!(outcome(), if code == 0 { "pass" } else { "fail" });
+        }
+    }
+}
