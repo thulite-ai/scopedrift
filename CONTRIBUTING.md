@@ -15,8 +15,8 @@ Thanks for looking. A few rules keep this codebase small, auditable, and fail-cl
    `unsafe_code` appears anywhere.
 3. **Fail closed.** Duplicate JSON keys, duplicate tool names, unknown manifest
    keys, malformed waivers, tampered lockfiles, deeply nested inputs, and
-   option-like Git arguments must return an explicit error and exit 2—never
-   silently succeed.
+   option-like Git arguments must return an explicit error and exit 2, never
+   succeed silently.
 4. **Be honest about heuristics.** Structural capability and schema checks are
    deterministic. Prompt-injection cue checks on natural-language descriptions
    are heuristics and must remain explicitly marked as `heuristic: true` with

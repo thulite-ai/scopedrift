@@ -50,9 +50,9 @@ $ echo $?
 
 Every `witness (verified)` payload is self-checked against `scopedrift`'s internal JSON Schema validator: rejected by `before`, accepted by `after`, and isolated against `before` with only that single constraint loosened (so sibling `required` removals never taint an `enum` or `maxLength` witness). Pass `--explain` for rule evidence, undecided witness diagnostics, and suspicious text diffs. The validator implements an explicit allow-list of keywords; a schema that uses any other keyword where it matters gets `witness (undecided)`, never `verified`. Local `#/$defs/...` and `#/definitions/...` references are followed, so a widening hidden in a shared definition is reported at every parameter that uses it. Invisible Unicode TAG-block payloads (`U+E0001..U+E007F`) are decoded verbatim so reviewers can read the hidden instruction directly in terminal output, look-alike letters (Cyrillic, Greek, fullwidth, accented and more) are folded before cue matching, and sensitive credential paths (`~/.ssh`, `id_rsa`, `id_ed25519`, `.env`, `.aws/credentials`, `mcp.json`, `~/.cursor`, `.npmrc`) and exfiltration instructions (`before using`, `send ... to`) are flagged as `SUSPICIOUS_DESCRIPTION`.
 
-- **Zero external dependencies** — hand-written strict RFC 8259 JSON parser, strict TOML parser, and pure-Rust FIPS-180-4 SHA-256.
+- **Zero external dependencies**: hand-written strict RFC 8259 JSON parser, strict TOML parser, and pure-Rust FIPS-180-4 SHA-256.
 - **`#![forbid(unsafe_code)]`** across every module and test.
-- **Full MCP 2026-07-28 surface** — hashes and diffs `outputSchema`, `title`, `_meta`, `execution`, `icons`, `x-mcp-header`, `default`/`enum`/`examples`/`const` injection surfaces, and OpenAI `strict`; fails closed (exit `2`) on unpaginated `nextCursor` (including `""`) and duplicate JSON keys.
+- **Full MCP 2026-07-28 surface**: hashes and diffs `outputSchema`, `title`, `_meta`, `execution`, `icons`, `x-mcp-header`, `default`/`enum`/`examples`/`const` injection surfaces, and OpenAI `strict`; fails closed (exit `2`) on unpaginated `nextCursor` (including `""`) and duplicate JSON keys.
 
 [Open the browser lab](https://thulite-ai.github.io/scopedrift/) (source in [examples/wasm-lab](examples/wasm-lab/README.md)): the same safe-Rust engine compiled to WebAssembly, with live editors and presets. Nothing leaves the tab.
 
@@ -154,7 +154,7 @@ $ echo $?
 
 ## Pull-request CI (blocking self-waivers)
 
-Add [`action.yml`](action.yml) in 3 lines — it downloads the `SHA256SUMS`-verified release binary (falling back to an offline source build if unavailable), auto-derives the PR git range, and emits inline `::error` annotations on findings:
+Add [`action.yml`](action.yml) in 3 lines. It downloads the `SHA256SUMS`-verified release binary (falling back to an offline source build if unavailable), auto-derives the PR git range, and emits inline `::error` annotations on findings:
 
 ```yaml
 - uses: thulite-ai/scopedrift@v0.2.1
