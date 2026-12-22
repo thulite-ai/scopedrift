@@ -231,10 +231,16 @@ impl Lockfile {
 
     /// Verifies `current` against this pinned lockfile and returns a full
     /// structural [`DiffReport`] pinpointing every added, removed, or mutated tool.
+    ///
+    /// A lockfile pins digests. A tool whose digest moved without any other
+    /// finding, such as one with its `anyOf` branches in a new order, gets one
+    /// [`ChangedNeutral`](crate::diff::FindingKind::ChangedNeutral) finding.
     #[must_use]
     pub fn verify(&self, current: &Catalog) -> DiffReport {
         let pinned = self.to_catalog();
-        diff_catalogs(&pinned, current)
+        let mut report = diff_catalogs(&pinned, current);
+        report.name_silent_changes(&pinned, current);
+        report
     }
 }
 

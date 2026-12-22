@@ -276,7 +276,8 @@ pub struct DiffReport {
 }
 
 impl DiffReport {
-    /// Returns `true` if no findings were detected (the catalogs are canonically identical).
+    /// Returns `true` if there are no findings. Two catalogs can differ in ways no
+    /// rule reports, so compare the catalog digests to learn whether they are identical.
     #[must_use]
     pub fn is_unchanged(&self) -> bool {
         self.findings.is_empty()
@@ -288,6 +289,31 @@ impl DiffReport {
         self.findings
             .iter()
             .any(|f| !f.waived && fail_on.triggers_on(f.kind))
+    }
+
+    /// Adds one neutral finding for every tool that both catalogs hold with
+    /// different digests while no other finding names it.
+    pub(crate) fn name_silent_changes(&mut self, before: &Catalog, after: &Catalog) {
+        for (name, old) in &before.tools {
+            let Some(new) = after.tools.get(name) else {
+                continue;
+            };
+            let (old_sha, new_sha) = (old.sha256_hex(), new.sha256_hex());
+            if old_sha == new_sha || self.findings.iter().any(|f| f.tool == *name) {
+                continue;
+            }
+            self.findings.push(make_finding(
+                name,
+                FindingKind::ChangedNeutral,
+                "tool",
+                "digest differs from the pinned one; no rule describes the change",
+                None,
+                None,
+                Some(old_sha),
+                Some(new_sha),
+            ));
+        }
+        sort_findings(&mut self.findings);
     }
 
     /// Computes summary counts for this report.
@@ -335,13 +361,7 @@ pub fn diff_catalogs(before: &Catalog, after: &Catalog) -> DiffReport {
     } else {
         diff_tools(before, after, &mut findings, &mut unresolved_refs);
     }
-    findings.sort_by(|a, b| {
-        a.tool
-            .cmp(&b.tool)
-            .then_with(|| a.kind.cmp(&b.kind))
-            .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| a.message.cmp(&b.message))
-    });
+    sort_findings(&mut findings);
 
     DiffReport {
         before_format: before.format,
@@ -354,6 +374,16 @@ pub fn diff_catalogs(before: &Catalog, after: &Catalog) -> DiffReport {
         stale_waivers: Vec::new(),
         unresolved_refs,
     }
+}
+
+fn sort_findings(findings: &mut [Finding]) {
+    findings.sort_by(|a, b| {
+        a.tool
+            .cmp(&b.tool)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.message.cmp(&b.message))
+    });
 }
 
 fn diff_tools(

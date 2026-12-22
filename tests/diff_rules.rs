@@ -661,6 +661,45 @@ fn lockfile_roundtrip_drift_pinpointing_and_tamper_detection() {
 }
 
 #[test]
+fn a_strict_pin_names_a_digest_change_that_no_rule_describes() {
+    let catalog = |schema: &str| {
+        let text = format!(
+            r#"{{"tools":[{{"name":"other","inputSchema":{{"type":"object"}}}},{{"name":"read","inputSchema":{schema}}}]}}"#
+        );
+        parse_catalog(&text, FormatSelection::Auto).unwrap()
+    };
+    let pinned = catalog(r#"{"anyOf":[{"required":["a"]},{"required":["b"]}]}"#);
+    let lock = Lockfile::from_catalog(&pinned);
+    assert!(lock.verify(&pinned).is_unchanged());
+
+    for silent in [
+        r#"{"anyOf":[{"required":["b"]},{"required":["a"]}]}"#,
+        r#"{"anyOf":[{"required":["a"]},{"required":["b"]}],"additionalProperties":true}"#,
+        r#"{"anyOf":[{"required":["a"]},{"required":["b"]}],"uniqueItems":false}"#,
+    ] {
+        let current = catalog(silent);
+        assert!(diff_catalogs(&pinned, &current).is_unchanged(), "{silent}");
+        let report = lock.verify(&current);
+        assert_eq!(report.findings.len(), 1, "{silent}");
+        let finding = &report.findings[0];
+        assert_eq!(finding.kind, FindingKind::ChangedNeutral);
+        assert_eq!(
+            (finding.tool.as_str(), finding.path.as_str()),
+            ("read", "tool")
+        );
+        assert_ne!(finding.before_sha256, finding.after_sha256);
+        assert!(report.has_violation(FailOn::Any));
+        assert!(!report.has_violation(FailOn::Description));
+    }
+
+    // A change that a rule does describe is reported once, by that rule.
+    let widened = catalog(r#"{"anyOf":[{"required":["b"]},{"required":["a"]},{}]}"#);
+    let report = lock.verify(&widened);
+    assert!(report.has_violation(FailOn::Any));
+    assert!(report.findings.iter().all(|f| f.path != "tool"));
+}
+
+#[test]
 fn schema_combinators_subtypes_const_multiple_of_and_metadata() {
     let before = r#"{
       "tools": [{

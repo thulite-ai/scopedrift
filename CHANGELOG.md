@@ -4,6 +4,7 @@
 
 - A schema with `unevaluatedProperties` or `unevaluatedItems` now fails when a new `allOf` branch, a new `anyOf` or `oneOf`, or a new `additionalProperties` or `items` schema lets through keys or items it used to reject. These changes were reported as narrowed, and adding `additionalProperties: true` was reported as unchanged.
 - `probe` now fails with exit 2 when a `tools/list` page carries a `resultType` other than `"complete"`, as `diff`, `lock` and `verify` already do for a saved snapshot. It used to merge the page into a complete catalog.
+- `verify` now reports a tool whose pinned digest changed when no other rule fires, for example after its `anyOf` branches were reordered or `additionalProperties: true` was spelled out. It used to print `UNCHANGED` and exit 0 beside two different digests. The new finding is `CHANGED_NEUTRAL`, so `--fail-on any`, the default for `verify`, exits 1. `diff` is unchanged.
 - Text output and evidence claims count in plain words, such as `1 capture` and `3 findings`. The JSON fields are unchanged.
 
 ## 0.2.1 · 2026-12-19
