@@ -904,6 +904,11 @@ fn a_changed_contract_is_never_unchanged() {
         format!(r#"{{"tools":[{{"name":"t","inputSchema":{{"type":"object",{schema}}}}}]}}"#)
     };
     let bound = |n: &str| mcp(&format!(r#""properties":{{"n":{{"maximum":{n}}}}}"#));
+    let openai = |note: &str| {
+        format!(
+            r#"[{{"type":"function","function":{{"name":"t",{note}"parameters":{{"type":"object"}}}},"function.note":"outer"}}]"#
+        )
+    };
     for (tag, a, b, codes) in [
         (
             "a decimal beyond 2^53",
@@ -940,6 +945,18 @@ fn a_changed_contract_is_never_unchanged() {
             mcp(r#""dependencies":{"enum":{"type":["string","null"],"enum":["b","a"]}}"#),
             mcp(r#""dependencies":{"enum":{"type":["null","string"],"enum":["a","b"]}}"#),
             [Some(0); 3],
+        ),
+        (
+            "two fields under one name",
+            openai(r#""note":"winter","#),
+            openai(r#""note":"summer","#),
+            [Some(2); 3],
+        ),
+        (
+            "a field that takes the name of another",
+            openai(""),
+            openai(r#""note":"outer","#),
+            [Some(2); 3],
         ),
     ] {
         let (a, b) = (dir.write("a.json", &a), dir.write("b.json", &b));

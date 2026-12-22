@@ -379,6 +379,12 @@ fn parse_openai_value(value: &JsonValue) -> Result<Catalog> {
             }
         }
         for (k, v) in obj {
+            // Fields of `function` are kept under such names, so this one could hide one of them.
+            if k.starts_with("function.") {
+                return Err(Error::Schema(format!(
+                    "OpenAI tool `{name}` has a field `{k}` beside `function`; expected it inside"
+                )));
+            }
             if !matches!(k.as_str(), "type" | "function") {
                 extra_metadata.insert(k.clone(), v.clone());
             }
