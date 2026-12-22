@@ -896,6 +896,49 @@ fn export_and_reports_cannot_share_a_destination_through_a_parent_alias() {
     }
 }
 
+/// Two catalogs that mean different things are never the same.
+#[test]
+fn a_changed_contract_is_never_unchanged() {
+    let dir = TempDir::new("exact");
+    let mcp = |schema: &str| {
+        format!(r#"{{"tools":[{{"name":"t","inputSchema":{{"type":"object",{schema}}}}}]}}"#)
+    };
+    let bound = |n: &str| mcp(&format!(r#""properties":{{"n":{{"maximum":{n}}}}}"#));
+    for (tag, a, b, codes) in [
+        (
+            "a decimal beyond 2^53",
+            bound("9007199254740992"),
+            bound("9007199254740993.0"),
+            [Some(0), Some(1), Some(1)],
+        ),
+        (
+            "the same number",
+            bound("9007199254740993"),
+            bound("9007199254740993.0"),
+            [Some(0); 3],
+        ),
+        (
+            "a rounded number",
+            bound("0.1"),
+            bound("0.10000000000000001"),
+            [Some(0), Some(2), Some(2)],
+        ),
+    ] {
+        let (a, b) = (dir.write("a.json", &a), dir.write("b.json", &b));
+        let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+        let lock = dir.path.join("a.lock");
+        let lock = lock.to_str().unwrap();
+        let got = [
+            &["lock", a, "-o", lock][..],
+            &["verify", b, "--lock", lock],
+            &["diff", a, b],
+        ]
+        .map(|args| run_cli(args).status.code());
+        assert_eq!(got, codes, "{tag}");
+        let _ = fs::remove_file(lock);
+    }
+}
+
 /// Writing an output must not cost the user a catalog, or another output.
 #[test]
 fn an_output_never_replaces_an_input_or_another_output() {

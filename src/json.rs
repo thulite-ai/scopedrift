@@ -7,6 +7,7 @@
 //!   stack-overflow denial of service on deeply nested inputs.
 //! - Rejects lone UTF-16 surrogates, unescaped control characters, trailing
 //!   commas, leading zeros, `NaN`/`Infinity`, and trailing tokens.
+//! - Keeps the exact value of every number and rejects one it cannot hold.
 //! - Stores object members in a [`BTreeMap`] so canonical serialization is
 //!   key-order-independent and deterministic.
 
@@ -94,6 +95,26 @@ impl JsonNumber {
             (Self::Float(a), Self::Int(b)) => compare_int_float(b, a).reverse(),
         }
     }
+}
+
+/// The digits and the power of ten of a JSON number, without its sign and without zeros at
+/// either end: `-12.50e3` gives `125` and `2`. `None` when the power is beyond `i64`.
+fn decimal(raw: &str) -> Option<(String, i64)> {
+    let raw = raw.trim_start_matches('-');
+    let (mantissa, power) = raw.split_once(['e', 'E']).unwrap_or((raw, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all = format!("{whole}{fraction}");
+    let digits = all.trim_end_matches('0');
+    if digits.is_empty() {
+        return Some((String::new(), 0));
+    }
+    let zeros = i64::try_from(all.len() - digits.len()).ok()?;
+    let power = power
+        .parse::<i64>()
+        .ok()?
+        .checked_add(zeros)?
+        .checked_sub(i64::try_from(fraction.len()).ok()?)?;
+    Some((digits.trim_start_matches('0').to_owned(), power))
 }
 
 fn compare_int_float(int_val: i128, float_val: f64) -> Ordering {
@@ -336,7 +357,8 @@ pub fn visible_json(json: &str) -> String {
 ///
 /// # Errors
 /// Returns [`Error::JsonParse`] on malformed syntax, duplicate object keys,
-/// lone UTF-16 surrogates, trailing data, or excessive nesting depth.
+/// lone UTF-16 surrogates, trailing data, a number with more digits than a 64-bit float can hold, or
+/// excessive nesting depth.
 pub fn parse_json(input: &str) -> Result<JsonValue> {
     parse_json_with_max_depth(input, MAX_JSON_DEPTH)
 }
@@ -634,7 +656,6 @@ impl Parser<'_> {
 
     fn parse_number(&mut self) -> Result<JsonNumber> {
         let start = self.pos;
-        let mut is_float = false;
 
         if self.peek() == Some(b'-') {
             let _ = self.advance_byte();
@@ -656,7 +677,6 @@ impl Parser<'_> {
         }
 
         if self.peek() == Some(b'.') {
-            is_float = true;
             let _ = self.advance_byte();
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
                 return Err(self.err("expected digit after decimal point in JSON number"));
@@ -667,7 +687,6 @@ impl Parser<'_> {
         }
 
         if matches!(self.peek(), Some(b'e' | b'E')) {
-            is_float = true;
             let _ = self.advance_byte();
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 let _ = self.advance_byte();
@@ -684,14 +703,28 @@ impl Parser<'_> {
             return Err(self.err("invalid JSON number slice"));
         };
 
-        if !is_float && let Ok(int_val) = raw.parse::<i128>() {
-            return Ok(JsonNumber::Int(int_val));
+        let exact = decimal(raw);
+        if let Some((digits, power)) = &exact
+            && let Ok(zeros @ 0..=38) = usize::try_from(*power)
+        {
+            let sign = if raw.starts_with('-') { "-" } else { "" };
+            let whole = format!("{sign}0{digits}{}", "0".repeat(zeros));
+            if let Ok(int_val) = whole.parse::<i128>() {
+                return Ok(JsonNumber::Int(int_val));
+            }
         }
 
         let parsed = raw
             .parse::<f64>()
             .map_err(|_| self.err(format!("invalid JSON number `{raw}`")))?;
-        JsonNumber::from_f64(parsed)
-            .ok_or_else(|| self.err(format!("non-finite JSON number `{raw}`")))
+        let number = JsonNumber::from_f64(parsed)
+            .ok_or_else(|| self.err(format!("non-finite JSON number `{raw}`")))?;
+        // Two numbers that share one float would look the same in every comparison.
+        if decimal(&number.to_string()) != exact {
+            return Err(self.err(format!(
+                "number `{raw}` has more digits than a 64-bit float can hold"
+            )));
+        }
+        Ok(number)
     }
 }

@@ -115,6 +115,42 @@ fn json_handles_surrogate_pairs_and_rejects_malformed_inputs() {
         JsonValue::Number(JsonNumber::Int(0))
     );
 
+    // Decimals are compared by their exact value, and so are integers.
+    for (a, b) in [
+        ("9007199254740993.0", "9007199254740993"),
+        ("-9007199254740993.00", "-9007199254740993"),
+        ("90071992547409.93e2", "9007199254740993"),
+        ("1e23", "100000000000000000000000"),
+        ("0.1E+1", "1"),
+        ("1200e-2", "12"),
+        ("0e99999999999999999999", "0"),
+        ("-0.000", "0"),
+        ("0.50", "5e-1"),
+        ("3.4028235e38", "340282350000000000000000000000000000000"),
+    ] {
+        assert_eq!(parse_json(a).unwrap(), parse_json(b).unwrap(), "{a} {b}");
+    }
+    assert_ne!(
+        parse_json("9007199254740993.0").unwrap(),
+        parse_json("9007199254740992").unwrap()
+    );
+    // Any other spelling of a number that needs rounding would hide a change.
+    for good in ["0.30000000000000004", "1.7976931348623157e308", "5e-324"] {
+        let value = parse_json(good).unwrap();
+        assert_eq!(parse_json(&value.to_canonical_json()).unwrap(), value);
+    }
+    for lossy in [
+        "0.10000000000000001",
+        "0.99999999999999999999",
+        "9007199254740993.5",
+        "1e-400",
+        "1e-99999999999999999999",
+        "340282346638528859811704183484516925441",
+    ] {
+        let err = parse_json(lossy).unwrap_err().to_string();
+        assert!(err.contains("more digits"), "{lossy}: {err}");
+    }
+
     // Adversarial / malformed JSON inputs must all be rejected.
     for bad in [
         "",
